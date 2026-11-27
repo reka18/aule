@@ -223,10 +223,15 @@ user   = "aule-web"
 ## 11. Distribution
 
 - **crates.io**: `cargo install aule`. Then `sudo aule service install` writes the unit or plist and creates users. Rust MSRV: latest stable minus 2.
-- **Homebrew**: tap `reka18/tap` first (`brew install reka18/tap/aule`), and homebrew-core later. The formula installs the binary and a `service do … end` block, so `sudo brew services start aule` runs it as a LaunchDaemon. A caveats message points to `aule init`.
+- **Homebrew**: the existing tap [`reka18/homebrew-tap`](https://github.com/reka18/homebrew-tap), which already ships CodeSmith (`brew install reka18/tap/aule`), and homebrew-core later. The formula installs the binary and a `service do … end` block, so `sudo brew services start aule` runs it as a LaunchDaemon. A caveats message points to `aule init`.
 - **apt**: a `.deb` built with `cargo-deb`, published to a signed apt repo (GitHub Pages + `reprepro`, or Cloudsmith or packagecloud). postinst creates the `aule` user and group, installs `aule.service` (disabled until `aule init` has written a config), and `prerm` drains gracefully. Supports amd64 and arm64.
-- **Release artefacts**: static musl Linux binaries (x86_64, aarch64) and macOS universal2. Each is signed with a SHA-256 manifest and Sigstore/cosign attestations. macOS binaries are codesigned and notarized (open question Q4).
-- **CI**: GitHub Actions on aulë's own pools, with GitHub-hosted runners for release signing.
+- **Releases follow [CodeSmith's process](https://github.com/reka18/codesmith/blob/main/RELEASING.md)**, reusing its scripts and keys rather than inventing a second pipeline:
+  - Builds and signing happen on the owner's machines. GitHub hosts the code and the release page, and holds no signing keys.
+  - Artefacts: static musl Linux tarballs (x86_64, aarch64, linked with zig), macOS arm64 and x86_64 tarballs, and the `.deb`s.
+  - macOS binaries are codesigned with the existing Developer ID Application key and notarized with notarytool on the Mac that holds them (adapting `scripts/sign-macos.sh`).
+  - `SHA256SUMS` is signed with minisign (`SHA256SUMS.minisig`, adapting `scripts/sign-release.sh`), using an aulë key separate from CodeSmith's. `aule upgrade` (if added) and the install script check it against the public key compiled in.
+  - The release stays a draft until both signing steps are done. A script modelled on `update-homebrew.sh` then pins the signed sha256 values into `Formula/aule.rb` in the tap.
+- **CI**: GitHub Actions for tests, on aulë's own self-hosted pools once they're dogfooding. Release builds and signing don't run in CI.
 
 ## 12. Implementation notes
 
@@ -268,7 +273,7 @@ user   = "aule-web"
 - **Q1. Privilege model on Linux**: should the daemon run as root (simple `setuid` per child) or as `aule` with `CAP_SETUID`/`CAP_SETGID` and an `AmbientCapabilities=` setting? The second is smaller but harder for users to debug.
 - **Q2. Job tracking**: is parsing the runner's stdout stable enough, or should aulë poll the runner's `busy` flag on GitHub as well? (Plan: both, with the local signal authoritative.)
 - **Q3. Cache poisoning**: should `toolcache` default to per-pool read-only plus a per-slot overlay, instead of per-slot read-write?
-- **Q4. macOS signing**: an Apple Developer ID for notarization. Whose?
+- **Q4. macOS signing**: *resolved.* Reuse CodeSmith's Developer ID Application key and notarytool setup (§11). Still to decide: whether aulë gets its own minisign key (recommended, so one key leaking doesn't compromise both tools) and its own notarytool profile name.
 - **Q5. Licence**: MIT/Apache-2.0 dual (the Rust norm)?
 - **Q6. Name**: `aule` (ASCII) for the crate, formula, package and binary, and "Aulë" in prose. Confirm there are no trademark conflicts before publishing.
 - **Q7. Runner self-update with JIT**: can a JIT-configured runner be started with self-update disabled? If not, should aulë accept in-place updates, or pin `runner_version` and refresh it fast enough that GitHub's minimum-version cutoff never bites?
