@@ -1,0 +1,274 @@
+# Aulë: specification
+
+> *Aulë, the smith of the Valar, maker of things.*
+> `aule` keeps a fixed number of GitHub Actions self-hosted runners ready on machines you own.
+
+Status: **draft v0.1** · 2026-11-26
+
+---
+
+## 1. Summary
+
+`aule` is a single Rust binary that supervises self-hosted GitHub Actions runners on bare metal (Linux and macOS). For each configured **pool** it keeps a fixed number of **slots**. Each slot runs one ephemeral runner at a time, from a single-use just-in-time (JIT) configuration, then cleans up and starts the next. It is installed with `cargo install aule`, `brew install aule` or `apt install aule`, and runs as a system service under a dedicated, unprivileged user.
+
+It replaces `bare-metal-gha-autoscaler` (bash), keeping what worked and designing out the failures listed in §2.
+
+## 2. Why: lessons from the bash fleet
+
+Every requirement below traces to a real failure seen running `bare-metal-gha-autoscaler` on a Linux workstation and a Mac mini.
+
+| # | What happened | Root cause | Requirement in aulë |
+|---|---|---|---|
+| L1 | Busy runners were killed mid-job, and GitHub failed the jobs with "lost communication with the server". | Scale-down picked a victim by index, without checking whether it was busy. | Fixed slot counts by default (§5.1). Any stop waits for the job to finish (§5.5). |
+| L2 | Duplicate loops for one slot, and orphaned `Runner.Worker` processes. | Children were tracked with PID files and `pkill` patterns. | The supervisor owns child process handles and process groups. No PID files and no `pkill` (§5.3). |
+| L3 | No fleet ever started on macOS. | `nohup` fails under launchd ("can't detach from console"). | No shell detaching. aulë runs in the foreground under systemd or launchd (§8). |
+| L4 | A fleet pointed at a renamed org failed silently for hours. A revoked token drained a fleet with only a log line repeated every 60 s. | Credential and config errors were treated as transient. | Classify errors as fatal or transient, report health, and alert (§7). `aule doctor` checks everything before start (§6). |
+| L5 | Same-named runners fought each other through `--replace`, and registration files were left on disk. | `config.sh` registration, reused names. | JIT config: single-use, nothing written to disk, unique names (§5.2). |
+| L6 | The admin token was visible to every job step. | It was inherited through the environment. | Credentials never enter a runner's environment. The supervisor and the jobs run as different users (§9). |
+| L7 | Fleets shared a user, home directory and caches with a personal account. | Ran as the login user. | A dedicated system user per pool, created by the package (§9). |
+| L8 | Tool caches grew to 108 GB of stale Flutter SDKs. Build output was lost to `git clean`. | Unmanaged caches. | Declared, size-capped caches that persist on purpose. Everything else is wiped every job (§5.4). |
+
+## 3. Goals and non-goals
+
+**Goals**
+- Keep N runners per pool online and idle-ready. Recover by itself from crashes, reboots, network loss and runner updates.
+- Never interrupt a running job, except on an explicit `--force`.
+- A clean workspace for every job, plus persistent caches you choose explicitly.
+- First-class Linux (systemd) and macOS (launchd), x86_64 and arm64.
+- One static binary. Install with cargo, brew or apt. Configure with one TOML file.
+- Operable without reading source: `aule status`, `aule doctor`, and clear logs and alerts.
+
+**Non-goals (v1)**
+- Windows.
+- Kubernetes. Use actions-runner-controller for that.
+- Demand-based autoscaling across machines. An optional bounded mode within one machine is a v2 candidate (§13).
+- Running jobs in containers or VMs per job. Isolation is a v2 candidate (§13).
+- Replacing the GitHub runner itself. aulë drives the official `actions/runner`.
+
+## 4. Concepts
+
+- **Pool**: a named group of slots on one machine. It shares a GitHub scope (an org, or a repo), labels, a runner group, a Unix user, caches and limits. One machine can have several pools, for example `skeptic` and `web`.
+- **Slot**: one position in a pool, numbered `1..=slots`. A slot runs at most one runner, and that runner runs one job, at a time. A slot has its own workspace, cache directories and runner name.
+- **Runner instance**: one JIT-configured, ephemeral `actions/runner` process. It is created for a slot, takes exactly one job (or none, if stopped while idle), and is never reused.
+- **Runner name**: `{name_prefix}-{slot}-{host_id}-{seq}`. `host_id` is a stable 6-hex identifier per machine, and `seq` is a per-slot counter. Names never repeat, so GitHub never has to arbitrate between two runners with the same name.
+
+## 5. Behaviour
+
+### 5.1 Slot model
+
+Each pool has a fixed `slots = N`. aulë keeps exactly N slots active. Idle runners are cheap on owned hardware, so there is no scaling logic in v1, and with it no wrong-victim bug (L1).
+
+### 5.2 Slot lifecycle
+
+```
+           ┌──────────────────────────────────────────────┐
+           ▼                                              │
+ PREPARE ──► REQUEST_JIT ──► RUNNING ──► (job ends) ──► CLEANUP
+   │             │  ▲            │                         │
+   │   transient │  │ backoff    │ drain / stop requested  │
+   │       error └──┘            ▼                         │
+   │   fatal error ──────────► FAILED (pool health=down)   │
+   └───────────────────────────────────────────────────────┘
+```
+
+1. **PREPARE**: ensure the slot's directories exist with the right ownership, the runner binary is the pinned version (§5.6), and the workspace is empty (§5.4).
+2. **REQUEST_JIT**: `POST /orgs/{org}/actions/runners/generate-jitconfig` (or `/repos/{owner}/{repo}/…`) with `name`, `runner_group_id`, `labels` and `work_folder`. GitHub returns `runner.id` and `encoded_jit_config`. The config is held only in memory and passed to the runner on its command line (§9).
+3. **RUNNING**: spawn `run.sh --jitconfig <cfg>` (or `Runner.Listener run --jitconfig`) as the pool's job user, in its own process group, with a curated environment (§9). Stream its stdout and stderr into aulë's log, tagged with pool, slot and runner. Parse lines like `Running job: …` and `Job … completed with result: …` to track `idle` and `busy`.
+4. **CLEANUP**: after the runner exits, kill anything left in its process group (strays a job left running), wipe the workspace, enforce cache caps, and delete the GitHub registration if it still exists (an idle runner that was stopped). Then loop.
+
+### 5.3 Supervision
+
+- aulë is the parent of every runner process. It holds the `Child` handle and the process group ID, and reaps exits directly. Nothing is tracked through files or found by pattern-matching.
+- The runner and everything it spawns run in a process group (and on Linux, a cgroup under aulë's unit where available), so cleanup can't miss descendants.
+- If the runner crashes, CLEANUP still runs and the slot restarts with a fresh JIT config. Repeated crashes back off exponentially (1 s → 5 min).
+- If aulë itself is killed, systemd or launchd restarts it. On start it reconciles: it lists the pool's runners on GitHub whose names have this machine's `host_id`, deletes offline leftovers, and starts slots from scratch.
+
+### 5.4 Workspace and caches
+
+- **Workspace** (`{state_dir}/pools/{pool}/slots/{n}/work`): wiped in PREPARE and in CLEANUP. Nothing a job leaves there survives.
+- **Caches**: declared per pool, persisted per slot (or per pool, if marked `shared = true`, read-mostly), and each exposed to jobs through an environment variable:
+
+  ```toml
+  [[pools.skeptic.caches]]
+  name = "cargo-target"; env = "CARGO_TARGET_DIR"; per_slot = true; max_size = "20GiB"
+  [[pools.skeptic.caches]]
+  name = "toolcache";    env = "RUNNER_TOOL_CACHE"; per_slot = true; max_size = "15GiB"; keep_newest_per_tool = 2
+  ```
+- Caps are enforced in CLEANUP. Over the cap, aulë evicts least-recently-used entries (by top-level directory atime or mtime). For `RUNNER_TOOL_CACHE` it keeps the newest `keep_newest_per_tool` versions of each tool (L8).
+- `aule cache ls|prune [--pool] [--slot]` inspects and prunes caches by hand.
+
+### 5.5 Stopping, draining, updating
+
+- `aule drain [--pool P] [--slot N]`: idle slots stop now (their runner is stopped and deregistered). Busy slots finish their job, then stop. Drained slots stay stopped until `aule resume`.
+- Service stop (SIGTERM): drain everything, waiting up to `shutdown_grace` (default 6 h, configurable), then stop. On a second SIGTERM, or when the grace period runs out, it stops busy runners and logs which jobs were cut off. systemd's `TimeoutStopSec` and launchd's `ExitTimeOut` are set from `shutdown_grace`.
+- `aule restart --graceful` (used by package upgrades): drain, re-exec the new binary, resume. Running jobs are never cut off (L1).
+- Changes to `aule.toml` are picked up by `aule reload` or SIGHUP. A slot count that grows starts new slots. One that shrinks drains the highest-numbered idle slots first and never touches busy ones.
+
+### 5.6 Runner binary management
+
+- aulë downloads `actions/runner` releases into `{state_dir}/runner/{version}/`, checks each against the SHA-256 published in the release notes, and runs slots from that directory (read-only for the job user).
+- Version policy: `runner_version = "latest"` (default) or a pinned `"2.338.2"`. With `latest`, aulë checks for a new release every 6 h, downloads and verifies it, and switches each slot over at its next PREPARE. It never swaps a running runner.
+- aulë should own updates, so runners never self-update in place in the middle of a slot. `--disableupdate` is a `config.sh` option, and whether JIT-configured runners can disable self-update is open question Q7. Until that's settled, a runner that self-updates is treated as part of its slot's run, and aulë's pinned version catches up at the next PREPARE. If GitHub refuses a version as too old, that's a pool health error that tells you to update.
+
+## 6. CLI
+
+```
+aule run                     # the daemon (foreground). What the service runs.
+aule status [--json]         # pools, slots: state, runner name, job (repo/run) if busy, uptime, GitHub view
+aule doctor [--pool P]       # preflight checks; exit code is non-zero on any failure
+aule drain|resume [--pool P] [--slot N]
+aule reload                  # re-read aule.toml
+aule logs [--pool P] [--slot N] [-f]
+aule cache ls|prune [--pool P] [--slot N]
+aule service install|uninstall [--user U]   # writes and enables the systemd unit or launchd plist
+aule token check [--pool P]  # validity, type, scopes or permissions, expiry
+aule init                    # interactive: writes aule.toml and the token file, runs doctor
+```
+
+`aule status` reconciles what aulë believes with what GitHub reports, and flags mismatches (for example, a runner reported offline while its process is alive). That shows things like the transient "all offline" view seen on 2026-11-27 instead of hiding them.
+
+`aule doctor` checks:
+- the org or repo exists
+- the token or App can list runners and generate JIT configs
+- the runner group exists and allows the target repos
+- the labels are valid
+- the job user exists and isn't an admin or sudoer
+- the directories have the right ownership and modes
+- free disk space against the cache caps
+- the runner version is allowed by GitHub
+- the declared tools are present (§10)
+- on macOS, whether the job user can use Xcode if requested
+
+The CLI talks to the daemon over a Unix socket (`{run_dir}/aule.sock`, mode 0660, group `aule`), so `status`, `drain` and the rest don't need root.
+
+## 7. Health, logging and alerts
+
+- **Error classes**:
+  - **Fatal**: 401 bad credentials, a missing org or repo (404), missing permissions (403). These stop the affected pool's slots from requesting new runners. Running jobs carry on.
+  - **Transient**: network failures, 5xx responses, secondary rate limits. These back off with jitter.
+  - **Rate limit**: aulë honours `x-ratelimit-reset` and `retry-after`.
+- **Pool health**: `up` / `degraded` (some slots failing) / `down` (fatal error), shown in `aule status`.
+- **Logs**: structured (JSON or logfmt), to journald on Linux and the unified log on macOS (subsystem `org.aule`), or a file.
+- **Metrics** (optional `[metrics] listen = "127.0.0.1:9184"`), as Prometheus text:
+  - `aule_slots{pool,state}`
+  - `aule_jobs_total{pool,result}`
+  - `aule_job_duration_seconds`
+  - `aule_jit_errors_total{pool,class}`
+  - `aule_cache_bytes{pool,cache}`
+  - `aule_token_expiry_seconds{pool}`
+- **Alerts** (optional): `[alerts] command = "/usr/local/bin/notify %s"` and/or `webhook = "https://…"`. They fire when pool health changes, when a token expires within 14 days, when free disk drops below a threshold, and on crash loops.
+
+## 8. Platform integration
+
+| | Linux | macOS |
+|---|---|---|
+| Service | systemd system unit `aule.service`: `Type=notify`, `Restart=always`, `NoNewPrivileges`, `ProtectSystem=strict`, `ReadWritePaths=` the state dirs, `KillMode=mixed`, `TimeoutStopSec` from `shutdown_grace`. | launchd `/Library/LaunchDaemons/org.aule.daemon.plist`: `KeepAlive`, `RunAtLoad`, `ExitTimeOut`, `ProcessType=Background`. aulë runs in the foreground, with no forking or `nohup` (L3). |
+| Users | Supervisor user `aule`. Job user per pool, default `aule-<pool>`, created with `useradd --system`, a locked password and no extra groups. | Hidden standard users created with `sysadminctl` and `dscl IsHidden 1`. aulë refuses to use an admin user. |
+| Paths | `/etc/aule/aule.toml`, `/etc/aule/secrets/` (0700 root or aule), `/var/lib/aule/`, `/var/log/aule/` (if logging to a file). | Homebrew prefix: `$(brew --prefix)/etc/aule/aule.toml`, `/Library/Application Support/aule/`. |
+| Privilege split | The daemon runs as root only to spawn runners as job users (`setuid` per child). The alternative is to run as `aule` with `CAP_SETUID`/`CAP_SETGID` only. See open question Q1. | Runs as root, launching each runner with `posix_spawn` as the job user. |
+
+## 9. Security model
+
+**Threats considered**
+1. A job reads the GitHub admin credential.
+2. A job running for one repo tampers with what a later job (possibly another repo's) reuses.
+3. A job escalates to root or to the owner's account.
+4. A fork PR runs untrusted code.
+
+**Measures**
+- **Credentials**: aulë reads them from a root-only file (`/etc/aule/secrets/<pool>.token`, mode 0600) or a GitHub App key. Only the aulë process holds them. Runners get a single-use JIT config and nothing else. Job users can't read the supervisor's `/proc/<pid>/environ` because it's a different uid (L6).
+- **GitHub App auth is preferred.** You configure `app_id`, `installation_id` and a private key, and aulë mints 1-hour installation tokens itself. There's no long-lived PAT to expire or revoke silently (L4). PATs (fine-grained: org "Self-hosted runners: read & write" only) remain supported.
+- **Environment**: a runner's environment is built from an allowlist (`PATH`, `HOME`, `LANG`, `TZ`, cache variables and the pool's `env = {}`), never inherited from the daemon.
+- **Persistence between jobs** is limited to the declared caches (§5.4). Caches are per slot by default, so one slot can't poison another's. The spec states plainly that a cache can be poisoned by a job in the same pool. Pools that hold secrets (deploys) should use a separate pool with `caches = []`, its own job user, and a runner group restricted to protected-branch workflows.
+- **Job users** are never in `sudo`, `admin`, `wheel` or `docker` (doctor enforces this). The systemd unit uses `NoNewPrivileges`, so `sudo` can't elevate.
+- **Docs and `doctor` warnings** cover fork PRs and `pull_request_target` on self-hosted runners.
+
+## 10. Configuration
+
+`/etc/aule/aule.toml`:
+
+```toml
+host_id = "auto"                  # stored in state_dir on first start
+state_dir = "/var/lib/aule"
+runner_version = "latest"          # or "2.338.2"
+shutdown_grace = "6h"
+
+[alerts]
+command = "/usr/local/bin/notify %s"
+
+[pools.skeptic]
+scope        = { org = "SkepticDogSoftware" }      # or { repo = "owner/name" }
+auth         = { app_id = 123456, installation_id = 789, key_file = "/etc/aule/secrets/skeptic.pem" }
+# auth       = { token_file = "/etc/aule/secrets/skeptic.token" }
+slots        = 5
+labels       = ["skeptic-baremetal"]               # added to self-hosted, OS, arch
+runner_group = "Default"
+name_prefix  = "baremetal-runner"
+user         = "aule-skeptic"
+env          = { JAVA_HOME = "/usr/lib/jvm/temurin-25-jdk-amd64" }
+path_prepend = ["~/.cargo/bin"]                    # relative to the job user's home
+require_tools = ["git", "git-lfs", "cc", "pkg-config", "gh"]   # checked by doctor
+caches = [
+  { name = "cargo-target", env = "CARGO_TARGET_DIR",  per_slot = true, max_size = "20GiB" },
+  { name = "toolcache",    env = "RUNNER_TOOL_CACHE", per_slot = true, max_size = "15GiB", keep_newest_per_tool = 2 },
+]
+
+[pools.web]
+scope  = { org = "OtherOrg" }
+auth   = { token_file = "/etc/aule/secrets/web.token" }
+slots  = 6
+user   = "aule-web"
+```
+
+## 11. Distribution
+
+- **crates.io**: `cargo install aule`. Then `sudo aule service install` writes the unit or plist and creates users. Rust MSRV: latest stable minus 2.
+- **Homebrew**: tap `reka18/tap` first (`brew install reka18/tap/aule`), and homebrew-core later. The formula installs the binary and a `service do … end` block, so `sudo brew services start aule` runs it as a LaunchDaemon. A caveats message points to `aule init`.
+- **apt**: a `.deb` built with `cargo-deb`, published to a signed apt repo (GitHub Pages + `reprepro`, or Cloudsmith or packagecloud). postinst creates the `aule` user and group, installs `aule.service` (disabled until `aule init` has written a config), and `prerm` drains gracefully. Supports amd64 and arm64.
+- **Release artefacts**: static musl Linux binaries (x86_64, aarch64) and macOS universal2. Each is signed with a SHA-256 manifest and Sigstore/cosign attestations. macOS binaries are codesigned and notarized (open question Q4).
+- **CI**: GitHub Actions on aulë's own pools, with GitHub-hosted runners for release signing.
+
+## 12. Implementation notes
+
+- Crates: `tokio`, `reqwest` (rustls), `serde` + `toml`, `clap`, `tracing` + `tracing-journald`, `nix` (process groups, setuid, signals), `sd-notify`, `jsonwebtoken` (App JWT), `octocrab` (optional) or a thin typed client covering roughly 6 endpoints.
+- GitHub endpoints used:
+  - `generate-jitconfig`
+  - list, get and delete runners
+  - list runner groups
+  - App: `POST /app/installations/{id}/access_tokens`
+  - `GET /repos/actions/runner/releases/latest`
+- Module layout: `config`, `github` (client, auth, error classes), `runner` (download, verify, spawn), `slot` (state machine), `pool`, `supervisor`, `cache`, `ipc` (socket and CLI), `platform::{systemd,launchd}`, `doctor`.
+- Testing:
+  - Unit tests for the slot state machine with a fake GitHub and a fake runner (a script that prints the real runner's log lines and exits with chosen codes).
+  - Integration tests in a container (Linux) and on a macOS CI runner, against a throwaway test org.
+  - Chaos tests: kill the runner, kill aulë, drop the network, revoke the token, fill the disk.
+
+## 13. Roadmap
+
+- **v0.1 (MVP)**: Linux, one or more pools, fixed slots, JIT config, PAT auth, workspace wipe, `status`, `doctor`, `drain`, a systemd unit, `cargo install`.
+- **v0.2**: macOS and launchd, GitHub App auth, caches with caps, metrics and alerts, Homebrew tap, `.deb`.
+- **v0.3**: graceful self-upgrade, `aule cache`, per-slot cgroup resource limits (CPU and memory per slot, so one job can't starve the others).
+- **v1.0**: stable config format, signed apt repo, homebrew-core submission, migration tool from `bare-metal-gha-autoscaler` (reads `.envrc` and `scaler.properties`, writes `aule.toml`).
+- **v2 candidates**:
+  - bounded on-host scaling (`min_idle`/`max`, idle-only scale-down)
+  - per-job throwaway users or containers
+  - Linux user namespaces
+  - webhook-driven runner start (`workflow_job` events) instead of always-on slots
+  - repo-level and enterprise scopes
+
+## 14. Migration from bare-metal-gha-autoscaler
+
+1. `aule init --from /path/to/bare-metal-gha-autoscaler` proposes a pool from `.envrc` and `scaler.properties`, and moves the token into `/etc/aule/secrets/`.
+2. Start the aulë pool alongside the old fleet with a different `name_prefix`, and check `aule status`.
+3. Drain the old fleet (`stop.sh` once idle, then `purge.sh` to deregister), and disable its unit.
+4. Workflows that target labels (`skeptic-baremetal`) don't change.
+
+## 15. Open questions
+
+- **Q1. Privilege model on Linux**: should the daemon run as root (simple `setuid` per child) or as `aule` with `CAP_SETUID`/`CAP_SETGID` and an `AmbientCapabilities=` setting? The second is smaller but harder for users to debug.
+- **Q2. Job tracking**: is parsing the runner's stdout stable enough, or should aulë poll the runner's `busy` flag on GitHub as well? (Plan: both, with the local signal authoritative.)
+- **Q3. Cache poisoning**: should `toolcache` default to per-pool read-only plus a per-slot overlay, instead of per-slot read-write?
+- **Q4. macOS signing**: an Apple Developer ID for notarization. Whose?
+- **Q5. Licence**: MIT/Apache-2.0 dual (the Rust norm)?
+- **Q6. Name**: `aule` (ASCII) for the crate, formula, package and binary, and "Aulë" in prose. Confirm there are no trademark conflicts before publishing.
+- **Q7. Runner self-update with JIT**: can a JIT-configured runner be started with self-update disabled? If not, should aulë accept in-place updates, or pin `runner_version` and refresh it fast enough that GitHub's minimum-version cutoff never bites?
