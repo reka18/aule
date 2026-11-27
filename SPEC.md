@@ -167,6 +167,41 @@ The CLI talks to the daemon over a Unix socket (`{run_dir}/aule.sock`, mode 0660
 | Paths | `/etc/aule/aule.toml`, `/etc/aule/secrets/` (0700 root or aule), `/var/lib/aule/`, `/var/log/aule/` (if logging to a file). | Homebrew prefix: `$(brew --prefix)/etc/aule/aule.toml`, `/Library/Application Support/aule/`. |
 | Privilege split | The daemon runs as root only to spawn runners as job users (`setuid` per child). The alternative is to run as `aule` with `CAP_SETUID`/`CAP_SETGID` only. See open question Q1. | Runs as root, launching each runner with `posix_spawn` as the job user. |
 
+### 8.1 Hosts and platforms
+
+A pool runs on exactly one machine, and every machine runs its own `aule` daemon. There is no cluster or controller. Linux pools need a Linux host. macOS pools, and anything that has to run macOS (including aulë's own macOS tests), need an Apple silicon Mac. macOS can't be virtualized on other hardware, and Apple's licence allows macOS VMs only on Apple hardware. Workflows choose a platform by label:
+
+```yaml
+jobs:
+  linux: { runs-on: [self-hosted, skeptic-baremetal] }
+  macos: { runs-on: [self-hosted, macOS, skeptic-macmini] }
+```
+
+A non-Mac host can store and serve macOS VM images (a `tart push` to any OCI registry), and can drive a Mac over SSH, but can't run them.
+
+### 8.2 macOS integration tests in a Tart VM
+
+aulë's macOS code changes the system: it creates hidden users, installs and boots launchd daemons, and kills and recovers processes. It's tested in a throwaway [Tart](https://tart.run) VM on the test Mac, never on the host itself.
+
+- **One VM at a time.** The test Mac also runs simulators, agent work and real runner slots, and Apple allows at most 2 macOS VMs per Mac. So the harness holds a host-wide lock (`/tmp/aule-tart.lock`, `flock`/`lockf`) and runs one VM at a time. A second test run waits for the lock, with a timeout. It doesn't start a second VM.
+- **Base image**: a pinned macOS image with Homebrew and `jq` (`aule-test-base`), built once from a Cirrus Labs image and stored on the test Mac (optionally pushed to a registry). Each run uses `tart clone aule-test-base aule-test-<run>`, a copy-on-write clone, so it costs only what the run writes.
+- **Run**:
+  1. clone, then `tart run --no-graphics`
+  2. wait for SSH
+  3. copy in the built `aule` binary and a test `aule.toml`, pointed at a throwaway test org, or at a fake GitHub API on the host
+  4. run the scenario suite
+  5. collect logs
+  6. `tart stop` and `tart delete`, always, including on failure, via a trap
+- **Scenarios**:
+  - `aule service install` creates a hidden standard user, refuses an admin user, and bootstraps the daemon
+  - slots reach RUNNING
+  - `kill -9` of a runner, then of aulë, recovers
+  - drain waits for a fake busy job
+  - `aule service uninstall` leaves no user, plist or processes
+  - `nohup`-free start-up works under launchd (L3)
+- **Entry point**: `cargo xtask test-macos`. It runs locally on the test Mac, or from a Linux host or CI job over SSH to it.
+- **Resources**: a VM with 4 CPUs and 8 GB of memory, a time limit per run (default 20 min), and a check for at least 60 GB of free disk before cloning.
+
 ## 9. Security model
 
 **Threats considered**
@@ -245,7 +280,7 @@ user   = "aule-web"
 - Module layout: `config`, `github` (client, auth, error classes), `runner` (download, verify, spawn), `slot` (state machine), `pool`, `supervisor`, `cache`, `ipc` (socket and CLI), `platform::{systemd,launchd}`, `doctor`.
 - Testing:
   - Unit tests for the slot state machine with a fake GitHub and a fake runner (a script that prints the real runner's log lines and exits with chosen codes).
-  - Integration tests in a container (Linux) and on a macOS CI runner, against a throwaway test org.
+  - Integration tests: Linux in a container, macOS in one throwaway Tart VM at a time (§8.2), both against a throwaway test org or a fake GitHub API.
   - Chaos tests: kill the runner, kill aulë, drop the network, revoke the token, fill the disk.
 
 ## 13. Roadmap
@@ -256,7 +291,7 @@ user   = "aule-web"
 - **v1.0**: stable config format, signed apt repo, homebrew-core submission, migration tool from `bare-metal-gha-autoscaler` (reads `.envrc` and `scaler.properties`, writes `aule.toml`).
 - **v2 candidates**:
   - bounded on-host scaling (`min_idle`/`max`, idle-only scale-down)
-  - per-job throwaway users or containers
+  - per-job isolation: throwaway users or containers on Linux, and a throwaway Tart VM per job on macOS. That starts with `max_vms = 1` per Mac, the same single-VM policy as testing (§8.2), and never more than Apple's limit of 2
   - Linux user namespaces
   - webhook-driven runner start (`workflow_job` events) instead of always-on slots
   - repo-level and enterprise scopes
