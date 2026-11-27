@@ -73,7 +73,7 @@ Each pool has a fixed `slots = N`. aulë keeps exactly N slots active. Idle runn
 ```
 
 1. **PREPARE**: ensure the slot's directories exist with the right ownership, the runner binary is the pinned version (§5.6), and the workspace is empty (§5.4).
-2. **REQUEST_JIT**: `POST /orgs/{org}/actions/runners/generate-jitconfig` (or `/repos/{owner}/{repo}/…`) with `name`, `runner_group_id`, `labels` and `work_folder`. GitHub returns `runner.id` and `encoded_jit_config`. The config is held only in memory and passed to the runner on its command line (§9).
+2. **REQUEST_JIT**: `POST /orgs/{org}/actions/runners/generate-jitconfig` (or `/repos/{owner}/{repo}/…`) with `name`, `runner_group_id`, `labels` and `work_folder`. GitHub returns `runner.id` and `encoded_jit_config`. The config is held only in memory and passed to the runner on its command line (§9). **`labels` must list every label, including `self-hosted`, the OS and the architecture.** A JIT runner gets only the labels it's given, with no defaults (verified 2026-11-27).
 3. **RUNNING**: spawn `run.sh --jitconfig <cfg>` (or `Runner.Listener run --jitconfig`) as the pool's job user, in its own process group, with a curated environment (§9). Stream its stdout and stderr into aulë's log, tagged with pool, slot and runner. Parse lines like `Running job: …` and `Job … completed with result: …` to track `idle` and `busy`.
 4. **CLEANUP**: after the runner exits, kill anything left in its process group (strays a job left running), wipe the workspace, enforce cache caps, and delete the GitHub registration if it still exists (an idle runner that was stopped). Then loop.
 
@@ -110,7 +110,7 @@ Each pool has a fixed `slots = N`. aulë keeps exactly N slots active. Idle runn
 
 - aulë downloads `actions/runner` releases into `{state_dir}/runner/{version}/`, checks each against the SHA-256 published in the release notes, and runs slots from that directory (read-only for the job user).
 - Version policy: `runner_version = "latest"` (default) or a pinned `"2.338.2"`. With `latest`, aulë checks for a new release every 6 h, downloads and verifies it, and switches each slot over at its next PREPARE. It never swaps a running runner.
-- aulë should own updates, so runners never self-update in place in the middle of a slot. `--disableupdate` is a `config.sh` option, and whether JIT-configured runners can disable self-update is open question Q7. Until that's settled, a runner that self-updates is treated as part of its slot's run, and aulë's pinned version catches up at the next PREPARE. If GitHub refuses a version as too old, that's a pool health error that tells you to update.
+- **JIT runners never self-update.** The JIT config's `.runner` settings carry `DisableUpdate: True`, and once GitHub deprecates a version it refuses the runner immediately: `Runner version v2.333.0 is deprecated and cannot receive messages … stop the service, no retry needed` (verified 2026-11-27 with 2.333.0, while 2.338.2 was current). So aulë must keep `runner_version` current. With `latest` it checks for releases every 6 h and fetches a new version before the old one is deprecated. aulë treats that log line, or the listener's "terminated" exit, as a fatal `runner-outdated` pool error: it fetches the newest release at once and retries, and never loops on the old binary.
 
 ## 6. CLI
 
@@ -307,10 +307,10 @@ user   = "aule-web"
 
 ## 15. Open questions
 
-- **Q1. Privilege model on Linux**: should the daemon run as root (simple `setuid` per child) or as `aule` with `CAP_SETUID`/`CAP_SETGID` and an `AmbientCapabilities=` setting? The second is smaller but harder for users to debug.
+- **Q1. Privilege model on Linux**: *resolved for v0.1.* The daemon runs as root and drops to the job user per child (`setuid`/`setgid`/`setgroups` before exec), because it's simpler to debug. Running as `aule` with only `CAP_SETUID`/`CAP_SETGID` is a later hardening step.
 - **Q2. Job tracking**: is parsing the runner's stdout stable enough, or should aulë poll the runner's `busy` flag on GitHub as well? (Plan: both, with the local signal authoritative.)
 - **Q3. Cache poisoning**: should `toolcache` default to per-pool read-only plus a per-slot overlay, instead of per-slot read-write?
 - **Q4. macOS signing**: *resolved.* Reuse CodeSmith's Developer ID Application key and notarytool setup (§11). Still to decide: whether aulë gets its own minisign key (recommended, so one key leaking doesn't compromise both tools) and its own notarytool profile name.
-- **Q5. Licence**: MIT/Apache-2.0 dual (the Rust norm)?
+- **Q5. Licence**: *resolved.* MIT, matching CodeSmith.
 - **Q6. Name**: `aule` (ASCII) for the crate, formula, package and binary, and "Aulë" in prose. Confirm there are no trademark conflicts before publishing.
-- **Q7. Runner self-update with JIT**: can a JIT-configured runner be started with self-update disabled? If not, should aulë accept in-place updates, or pin `runner_version` and refresh it fast enough that GitHub's minimum-version cutoff never bites?
+- **Q7. Runner self-update with JIT**: *resolved.* JIT runners have self-update disabled, and GitHub refuses deprecated versions, so aulë owns runner updates (§5.6).
