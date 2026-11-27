@@ -27,6 +27,7 @@ Every requirement below traces to a real failure seen running `bare-metal-gha-au
 | L6 | The admin token was visible to every job step. | It was inherited through the environment. | Credentials never enter a runner's environment. The supervisor and the jobs run as different users (§9). |
 | L7 | Fleets shared a user, home directory and caches with a personal account. | Ran as the login user. | A dedicated system user per pool, created by the package (§9). |
 | L8 | Tool caches grew to 108 GB of stale Flutter SDKs. Build output was lost to `git clean`. | Unmanaged caches. | Declared, size-capped caches that persist on purpose. Everything else is wiped every job (§5.4). |
+| L9 | A repo's tests failed with "Invalid image data" on some runners and passed on others. 3 of 5 slots had kept 147 Git LFS pointer files in place of the real images after the app moved into `app/`. | `_work/<repo>` persisted between ephemeral jobs, and `actions/checkout` reused it without rewriting files git considered up to date. | The workspace is wiped before every job (§5.4). An optional per-slot LFS object cache outside the workspace avoids downloading unchanged LFS files again. |
 
 ## 3. Goals and non-goals
 
@@ -85,7 +86,8 @@ Each pool has a fixed `slots = N`. aulë keeps exactly N slots active. Idle runn
 
 ### 5.4 Workspace and caches
 
-- **Workspace** (`{state_dir}/pools/{pool}/slots/{n}/work`): wiped in PREPARE and in CLEANUP. Nothing a job leaves there survives.
+- **Workspace** (`{state_dir}/pools/{pool}/slots/{n}/work`): wiped in PREPARE and in CLEANUP. Nothing a job leaves there survives. That includes checkouts, so there's no stale LFS or git state (L9).
+- **LFS object cache** (optional, `lfs_cache = true`): a per-slot `lfs.storage` outside the workspace, set for the runner through `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`. Fresh checkouts reuse LFS objects that are already downloaded, which saves time and GitHub LFS bandwidth.
 - **Caches**: declared per pool, persisted per slot (or per pool, if marked `shared = true`, read-mostly), and each exposed to jobs through an environment variable:
 
   ```toml
