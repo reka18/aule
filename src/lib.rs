@@ -1,0 +1,5 @@
+//! aulë: keeps a fixed number of self-hosted GitHub Actions runners ready on
+//! machines you own. See `SPEC.md` for the design.
+
+pub mod github;
+pub mod secret;

@@ -1,0 +1,29 @@
+[package]
+name = "aule"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.98"
+description = "Keeps self-hosted GitHub Actions runners ready on machines you own (Linux, macOS)"
+license = "MIT"
+repository = "https://github.com/reka18/aule"
+readme = "README.md"
+keywords = ["github-actions", "ci", "runner", "self-hosted"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+wiremock = "0.6"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
