@@ -96,6 +96,9 @@ pub async fn run(config_path: &Path, mut shutdown: watch::Receiver<u32>) -> Resu
     });
     let listener = bind_socket(&cfg.socket, nix::unistd::geteuid().is_root())?;
     info!(socket = %cfg.socket.display(), "listening for control requests");
+    // Under systemd (Type=notify), `systemctl start` returns once pools are
+    // started and the socket answers. Outside systemd this does nothing.
+    let _ = sd_notify::notify(false, &[sd_notify::NotifyState::Ready]);
 
     let mut signals = 0;
     let mut force_at: Option<tokio::time::Instant> = None;
@@ -123,6 +126,7 @@ pub async fn run(config_path: &Path, mut shutdown: watch::Receiver<u32>) -> Resu
                     signals = n;
                     if signals == 1 {
                         info!(grace = ?cfg.shutdown_grace, "shutting down: draining all pools");
+                        let _ = sd_notify::notify(false, &[sd_notify::NotifyState::Stopping]);
                         drain_all(&daemon, false).await;
                         force_at = Some(tokio::time::Instant::now() + cfg.shutdown_grace);
                     } else {
