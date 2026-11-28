@@ -4,3 +4,4 @@
 pub mod github;
 pub mod runner;
 pub mod secret;
+pub mod slot;
