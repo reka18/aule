@@ -2,4 +2,5 @@
 //! machines you own. See `SPEC.md` for the design.
 
 pub mod github;
+pub mod runner;
 pub mod secret;

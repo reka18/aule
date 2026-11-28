@@ -36,13 +36,23 @@ impl RunnerRelease {
 
     #[must_use]
     pub fn download_url(&self, platform: &str) -> String {
+        self.download_url_from(DOWNLOAD_BASE, platform)
+    }
+
+    /// The tarball URL under another base, for mirrors and tests.
+    #[must_use]
+    pub fn download_url_from(&self, base: &str, platform: &str) -> String {
         format!(
-            "https://github.com/actions/runner/releases/download/v{}/{}",
+            "{}/v{}/{}",
+            base.trim_end_matches('/'),
             self.version,
             self.asset_name(platform)
         )
     }
 }
+
+/// Where `actions/runner` release tarballs are downloaded from.
+pub const DOWNLOAD_BASE: &str = "https://github.com/actions/runner/releases/download";
 
 /// Pulls `<!-- BEGIN SHA {platform} -->{hex}<!-- END SHA {platform} -->`
 /// markers out of a release body. Anything that isn't 64 lowercase hex

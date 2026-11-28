@@ -12,7 +12,7 @@ use reqwest::{Method, header};
 use serde::de::DeserializeOwned;
 
 pub use error::Error;
-pub use release::{RunnerRelease, parse_checksums};
+pub use release::{DOWNLOAD_BASE, RunnerRelease, parse_checksums};
 pub use types::{JitConfig, JitRequest, Label, Runner, RunnerGroup, Scope, TokenInfo, TokenKind};
 
 use crate::secret::Secret;
