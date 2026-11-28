@@ -263,6 +263,15 @@ async fn ask_all(
 ) -> Result<(PoolAnswers, String), Error> {
     let scope = ask_scope(prompt)?;
     let (client, token) = ask_token(prompt, &scope, api).await?;
+    let scope = match client.canonical_scope(&scope).await {
+        Ok(canonical) => {
+            if canonical != scope {
+                prompt.say(&format!("  (GitHub spells it {})", describe(&canonical)));
+            }
+            canonical
+        }
+        Err(_) => scope,
+    };
     let runner_group = ask_runner_group(prompt, &client, &scope).await?;
     let name = ask_pool_name(prompt, &scope, existing)?;
     let labels = ask_labels(prompt)?;
@@ -564,6 +573,13 @@ async fn check_token(client: &Client, scope: &Scope) -> Result<String, String> {
         let _ = write!(s, "; it expires {exp}");
     }
     Ok(s)
+}
+
+fn describe(scope: &Scope) -> String {
+    match scope {
+        Scope::Org(o) => o.clone(),
+        Scope::Repo { owner, repo } => format!("{owner}/{repo}"),
+    }
 }
 
 fn kind(k: TokenKind) -> &'static str {

@@ -134,6 +134,35 @@ impl Client {
         Ok(list.runner_groups)
     }
 
+    /// The scope as GitHub spells it (`auditramp` → `auditRAMP`). Names are
+    /// case-insensitive on GitHub, but configs and logs should match the UI.
+    pub async fn canonical_scope(&self, scope: &Scope) -> Result<Scope> {
+        #[derive(serde::Deserialize)]
+        struct Org {
+            login: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Repo {
+            full_name: String,
+        }
+        Ok(match scope {
+            Scope::Org(o) => Scope::Org(self.get_json::<Org>(&format!("orgs/{o}")).await?.login),
+            Scope::Repo { owner, repo } => {
+                let full = self
+                    .get_json::<Repo>(&format!("repos/{owner}/{repo}"))
+                    .await?
+                    .full_name;
+                match full.split_once('/') {
+                    Some((o, r)) => Scope::Repo {
+                        owner: o.into(),
+                        repo: r.into(),
+                    },
+                    None => scope.clone(),
+                }
+            }
+        })
+    }
+
     /// `GET /user`: who the token belongs to, its type, scopes and expiry.
     pub async fn token_info(&self) -> Result<TokenInfo> {
         let resp = self.send(self.request(Method::GET, "user")).await?;
