@@ -1,0 +1,34 @@
+# aulë as a system service (SPEC §8). Installed by packaging/install.sh, or
+# by hand: copy to /etc/systemd/system/, then `systemctl enable --now aule`.
+[Unit]
+Description=aulë: self-hosted GitHub Actions runners
+Documentation=https://github.com/reka18/aule
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# aulë says READY once its pools have started and the control socket answers.
+Type=notify
+ExecStart=/usr/local/bin/aule run --config /etc/aule/aule.toml
+Environment=AULE_LOG=info
+Restart=always
+RestartSec=5s
+
+# aulë runs as root only to start each runner as its pool's job user. Jobs
+# can't gain privileges back (no sudo, no setuid binaries).
+NoNewPrivileges=yes
+ProtectSystem=full
+PrivateTmp=yes
+RuntimeDirectory=aule
+# The socket inside is 0660, group aule; the directory only needs traversing.
+RuntimeDirectoryMode=0755
+StateDirectory=aule
+
+# Stopping drains: idle runners stop at once, running jobs finish. SIGTERM
+# goes to aulë only (KillMode=mixed), which drains its runners itself, then
+# forces after shutdown_grace (aule.toml). Keep this longer than that.
+KillMode=mixed
+TimeoutStopSec=6h15min
+
+[Install]
+WantedBy=multi-user.target

@@ -1,6 +1,8 @@
 //! Live check of the GitHub client against a repo you administer:
 //!
-//!   AULE_TOKEN=$(gh auth token) cargo run --example smoke -- owner/repo
+//! ```text
+//! AULE_TOKEN=$(gh auth token) cargo run --example smoke -- owner/repo
+//! ```
 //!
 //! Registers a JIT runner (never started) in that repo and deletes it again.
 //! Use a repo with no workflows, so nothing can be queued onto the runner.
