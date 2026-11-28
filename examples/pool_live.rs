@@ -84,7 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     tx.send(Stop::Drain)?;
-    let stats = run.await?;
-    println!("done: {stats:?}");
+    let finished = run.await?;
+    println!("done: {finished:?}");
     Ok(())
 }
