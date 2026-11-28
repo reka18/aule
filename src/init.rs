@@ -1,0 +1,993 @@
+//! `aule init` (SPEC §6): a terminal wizard that adds a pool of runners to
+//! this machine. It checks every answer against GitHub as it goes, shows
+//! exactly what it will change, and only then writes anything.
+//!
+//! Prompts and host actions (users, systemd) sit behind [`Prompt`] and
+//! [`Host`], so the whole wizard runs in tests with scripted answers.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use crate::config::{self, Config, JobUser};
+use crate::doctor::{self, Status};
+use crate::github::{self, Client, RunnerGroup, Scope, TokenKind};
+use crate::secret::Secret;
+
+/// How the wizard asks questions.
+pub trait Prompt {
+    /// Index of the chosen item.
+    fn select(&mut self, prompt: &str, items: &[String], default: usize) -> std::io::Result<usize>;
+    fn input(&mut self, prompt: &str, default: &str) -> std::io::Result<String>;
+    /// Hidden input, for tokens.
+    fn secret(&mut self, prompt: &str) -> std::io::Result<String>;
+    fn confirm(&mut self, prompt: &str, default: bool) -> std::io::Result<bool>;
+    fn say(&mut self, line: &str);
+}
+
+/// The real terminal.
+pub struct Terminal;
+
+impl Prompt for Terminal {
+    fn select(&mut self, prompt: &str, items: &[String], default: usize) -> std::io::Result<usize> {
+        dialoguer::Select::new()
+            .with_prompt(prompt)
+            .items(items)
+            .default(default)
+            .interact()
+            .map_err(io_err)
+    }
+    fn input(&mut self, prompt: &str, default: &str) -> std::io::Result<String> {
+        let mut i = dialoguer::Input::<String>::new()
+            .with_prompt(prompt)
+            .allow_empty(true);
+        if !default.is_empty() {
+            i = i.default(default.to_owned());
+        }
+        i.interact_text().map_err(io_err)
+    }
+    fn secret(&mut self, prompt: &str) -> std::io::Result<String> {
+        dialoguer::Password::new()
+            .with_prompt(prompt)
+            .allow_empty_password(true)
+            .interact()
+            .map_err(io_err)
+    }
+    fn confirm(&mut self, prompt: &str, default: bool) -> std::io::Result<bool> {
+        dialoguer::Confirm::new()
+            .with_prompt(prompt)
+            .default(default)
+            .interact()
+            .map_err(io_err)
+    }
+    fn say(&mut self, line: &str) {
+        println!("{line}");
+    }
+}
+
+fn io_err(e: dialoguer::Error) -> std::io::Error {
+    match e {
+        dialoguer::Error::IO(e) => e,
+    }
+}
+
+/// The aulë service's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Service {
+    NotInstalled,
+    Inactive,
+    Active,
+}
+
+/// What the wizard needs from the machine.
+pub trait Host {
+    fn is_root(&self) -> bool;
+    fn user(&self, name: &str) -> Option<JobUser>;
+    /// Whether `user` is root or in a group that grants root.
+    fn privileged(&self, user: &JobUser) -> Option<String>;
+    fn create_user(&self, name: &str) -> std::io::Result<()>;
+    fn docker_available(&self) -> bool;
+    fn cpus(&self) -> u32;
+    fn service(&self) -> Service;
+    /// Enables and starts aulë, or restarts it if it's running.
+    fn start_service(&self, restart: bool) -> std::io::Result<()>;
+}
+
+/// This machine.
+pub struct System;
+
+const PRIVILEGED: &[&str] = &["sudo", "admin", "wheel", "docker", "adm", "root"];
+
+impl Host for System {
+    fn is_root(&self) -> bool {
+        nix::unistd::geteuid().is_root()
+    }
+    fn user(&self, name: &str) -> Option<JobUser> {
+        config::UserDb::lookup(&config::SystemUsers, name)
+    }
+    fn privileged(&self, user: &JobUser) -> Option<String> {
+        if user.uid == 0 {
+            return Some("it is root".into());
+        }
+        PRIVILEGED.iter().find_map(|g| {
+            let grp = nix::unistd::Group::from_name(g).ok().flatten()?;
+            (grp.gid.as_raw() == user.gid || grp.mem.contains(&user.name))
+                .then(|| format!("it is in group {g}"))
+        })
+    }
+    fn create_user(&self, name: &str) -> std::io::Result<()> {
+        let home = format!("/home/{name}");
+        run_cmd(
+            "useradd",
+            &[
+                "--create-home",
+                "--home-dir",
+                &home,
+                "--shell",
+                "/bin/bash",
+                "--user-group",
+                name,
+            ],
+        )?;
+        run_cmd("passwd", &["-l", name])?;
+        run_cmd("chmod", &["750", &home])
+    }
+    fn docker_available(&self) -> bool {
+        Path::new("/var/run/docker.sock").exists()
+    }
+    fn cpus(&self) -> u32 {
+        std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1))
+    }
+    fn service(&self) -> Service {
+        let installed = std::process::Command::new("systemctl")
+            .args(["cat", "aule.service"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !installed {
+            return Service::NotInstalled;
+        }
+        let active = std::process::Command::new("systemctl")
+            .args(["is-active", "--quiet", "aule"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if active {
+            Service::Active
+        } else {
+            Service::Inactive
+        }
+    }
+    fn start_service(&self, restart: bool) -> std::io::Result<()> {
+        if restart {
+            run_cmd("systemctl", &["restart", "aule"])
+        } else {
+            run_cmd("systemctl", &["enable", "--now", "aule"])
+        }
+    }
+}
+
+fn run_cmd(cmd: &str, args: &[&str]) -> std::io::Result<()> {
+    let st = std::process::Command::new(cmd).args(args).status()?;
+    if st.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "{cmd} {} failed ({st})",
+            args.join(" ")
+        )))
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("aule init sets up users and files under /etc/aule, so run it as root: sudo aule init")]
+    NotRoot,
+    #[error("setup cancelled; nothing was changed")]
+    Cancelled,
+    #[error("the existing config has problems; fix them first:\n{0}")]
+    BadConfig(String),
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    #[error("writing the config produced an invalid file, so the old one was restored: {0}")]
+    Invalid(String),
+}
+
+/// What the wizard decided, before anything is written.
+/// A record of the user's answers; each yes/no is its own question.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolAnswers {
+    pub name: String,
+    pub scope: Scope,
+    pub runner_group: String,
+    pub labels: Vec<String>,
+    pub slots: u32,
+    pub user: String,
+    pub create_user: bool,
+    pub docker: bool,
+    pub toolcache: bool,
+    pub cargo_cache: bool,
+}
+
+/// What `run` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Done {
+    pub pool: String,
+    pub doctor_failures: usize,
+    pub service: Service,
+}
+
+/// Runs the wizard. `config_path` is where aule.toml lives (its secrets go
+/// in `secrets/` next to it). `api_url` overrides GitHub's API root.
+pub async fn run(
+    prompt: &mut dyn Prompt,
+    host: &dyn Host,
+    config_path: &Path,
+    api_url: Option<&str>,
+) -> Result<Done, Error> {
+    if !host.is_root() {
+        return Err(Error::NotRoot);
+    }
+    prompt.say("aulë setup: adds a pool of self-hosted GitHub Actions runners to this machine.");
+    prompt.say("Nothing is changed until you confirm the summary at the end.\n");
+
+    let existing = Existing::load(config_path)?;
+    if !existing.pools.is_empty() {
+        let list: Vec<String> = existing
+            .pools
+            .iter()
+            .map(|(n, s)| format!("{n} ({s} slots)"))
+            .collect();
+        prompt.say(&format!(
+            "Existing pools in {}: {}\n",
+            config_path.display(),
+            list.join(", ")
+        ));
+    }
+    let api = api_url
+        .map(str::to_owned)
+        .or(existing.api_url.clone())
+        .unwrap_or_else(|| "https://api.github.com".into());
+
+    let (a, token) = ask_all(prompt, host, &existing, &api).await?;
+    apply(prompt, host, config_path, &existing, &a, &token, &api)?;
+    finish(prompt, host, config_path, &a).await
+}
+
+/// Every question, in order. Nothing is written.
+async fn ask_all(
+    prompt: &mut dyn Prompt,
+    host: &dyn Host,
+    existing: &Existing,
+    api: &str,
+) -> Result<(PoolAnswers, String), Error> {
+    let scope = ask_scope(prompt)?;
+    let (client, token) = ask_token(prompt, &scope, api).await?;
+    let runner_group = ask_runner_group(prompt, &client, &scope).await?;
+    let name = ask_pool_name(prompt, &scope, existing)?;
+    let labels = ask_labels(prompt)?;
+    let slots = ask_slots(prompt, host, existing)?;
+    let (user, create_user) = ask_user(prompt, host, &name)?;
+    let docker = host.docker_available()
+        && prompt.confirm(
+            "Do this pool's jobs use Docker? (gives jobs root-equivalent access to this machine)",
+            false,
+        )?;
+    let toolcache = prompt.confirm(
+        "Keep a tool cache per slot (downloads from setup-node, setup-java, …)?",
+        true,
+    )?;
+    let cargo_cache =
+        prompt.confirm("Keep a Cargo build cache per slot (Rust projects)?", false)?;
+    let a = PoolAnswers {
+        name,
+        scope,
+        runner_group,
+        labels,
+        slots,
+        user,
+        create_user,
+        docker,
+        toolcache,
+        cargo_cache,
+    };
+    Ok((a, token))
+}
+
+/// Shows the summary and, once confirmed, makes the changes. Returns the
+/// token file.
+fn apply(
+    prompt: &mut dyn Prompt,
+    host: &dyn Host,
+    config_path: &Path,
+    existing: &Existing,
+    a: &PoolAnswers,
+    token: &str,
+    api: &str,
+) -> Result<PathBuf, Error> {
+    let secrets = config_path
+        .parent()
+        .unwrap_or(Path::new("/etc/aule"))
+        .join("secrets");
+    let token_file = secrets.join(format!("{}.token", a.name));
+    let block = pool_toml(a, &token_file);
+    prompt.say("\nSummary");
+    if a.create_user {
+        prompt.say(&format!(
+            "  • create user {} (locked password, no extra groups)",
+            a.user
+        ));
+    }
+    prompt.say(&format!(
+        "  • save the token to {} (root only)",
+        token_file.display()
+    ));
+    prompt.say(&format!(
+        "  • {} {}",
+        if existing.file_exists && !existing.template {
+            "add to"
+        } else {
+            "create"
+        },
+        config_path.display()
+    ));
+    for line in block.lines() {
+        prompt.say(&format!("      {line}"));
+    }
+    if !prompt.confirm("Apply these changes?", true)? {
+        return Err(Error::Cancelled);
+    }
+
+    if a.create_user {
+        host.create_user(&a.user)?;
+        prompt.say(&format!("✓ created user {}", a.user));
+    }
+    write_token(&secrets, &token_file, token)?;
+    prompt.say(&format!("✓ saved the token to {}", token_file.display()));
+    write_config(config_path, existing, a, &token_file, api)?;
+    prompt.say(&format!("✓ updated {}", config_path.display()));
+    Ok(token_file)
+}
+
+/// Runs `aule doctor` on the new pool and offers to start aulë.
+async fn finish(
+    prompt: &mut dyn Prompt,
+    host: &dyn Host,
+    config_path: &Path,
+    a: &PoolAnswers,
+) -> Result<Done, Error> {
+    prompt.say("\nChecking the new pool (aule doctor):");
+    let checks = doctor::run(config_path, Some(&a.name)).await;
+    for c in &checks {
+        prompt.say(&format!("  {c}"));
+    }
+    let doctor_failures = checks.iter().filter(|c| c.status == Status::Fail).count();
+
+    let service = host.service();
+    if doctor_failures > 0 {
+        prompt.say("\nFix the failed checks, then start aulë with: sudo systemctl restart aule");
+    } else {
+        match service {
+            Service::NotInstalled => prompt.say(
+                "\nThe aule service isn't installed: run packaging/install.sh, then sudo systemctl enable --now aule",
+            ),
+            Service::Inactive => {
+                if prompt.confirm("Start aulë now (and at every boot)?", true)? {
+                    host.start_service(false)?;
+                    prompt.say("✓ started aulë");
+                }
+            }
+            Service::Active => {
+                if prompt.confirm("Restart aulë to start the new pool? Running jobs finish first.", true)? {
+                    host.start_service(true)?;
+                    prompt.say("✓ restarted aulë");
+                }
+            }
+        }
+    }
+    let mut runs_on = vec!["self-hosted".to_owned()];
+    runs_on.extend(a.labels.iter().cloned());
+    prompt.say(&format!(
+        "\nDone. Check on it with: aule status\nIn workflows, target it with: runs-on: [{}]",
+        runs_on.join(", ")
+    ));
+    Ok(Done {
+        pool: a.name.clone(),
+        doctor_failures,
+        service,
+    })
+}
+
+/// The config as it is now.
+struct Existing {
+    file_exists: bool,
+    /// The example install.sh writes; replaced, not added to.
+    template: bool,
+    text: String,
+    pools: Vec<(String, u32)>,
+    api_url: Option<String>,
+}
+
+impl Existing {
+    fn load(path: &Path) -> Result<Self, Error> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Existing {
+                    file_exists: false,
+                    template: false,
+                    text: String::new(),
+                    pools: vec![],
+                    api_url: None,
+                });
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let cfg = Config::load(path).map_err(|e| Error::BadConfig(e.to_string()))?;
+        let template = cfg.pools.len() == 1
+            && cfg
+                .pools
+                .get("example")
+                .is_some_and(|p| p.scope.org.as_deref() == Some("YourOrg"));
+        let pools = if template {
+            vec![]
+        } else {
+            cfg.pools
+                .iter()
+                .map(|(n, p)| (n.clone(), p.slots))
+                .collect()
+        };
+        let api_url = (cfg.api_url != "https://api.github.com").then(|| cfg.api_url.clone());
+        Ok(Existing {
+            file_exists: true,
+            template,
+            text,
+            pools,
+            api_url,
+        })
+    }
+
+    fn slots(&self) -> u32 {
+        self.pools.iter().map(|(_, s)| s).sum()
+    }
+}
+
+fn ask_scope(prompt: &mut dyn Prompt) -> Result<Scope, Error> {
+    let kinds = [
+        "An organization (all its repositories can use the runners)".to_owned(),
+        "A single repository".to_owned(),
+    ];
+    let k = prompt.select("Where should the runners be registered?", &kinds, 0)?;
+    loop {
+        if k == 0 {
+            let org = prompt
+                .input("Organization name (as in github.com/<org>)", "")?
+                .trim()
+                .to_owned();
+            if !org.is_empty() && !org.contains('/') && !org.contains(char::is_whitespace) {
+                return Ok(Scope::Org(org));
+            }
+            prompt.say("  That doesn't look like an organization name.");
+        } else {
+            let r = prompt
+                .input("Repository (owner/name)", "")?
+                .trim()
+                .to_owned();
+            if let Some((owner, repo)) = r.split_once('/')
+                && !owner.is_empty()
+                && !repo.is_empty()
+                && !repo.contains('/')
+            {
+                return Ok(Scope::Repo {
+                    owner: owner.into(),
+                    repo: repo.into(),
+                });
+            }
+            prompt.say("  Use the form owner/name.");
+        }
+    }
+}
+
+/// What a token needs, in words, for `scope`.
+fn token_help(scope: &Scope) -> String {
+    match scope {
+        Scope::Org(org) => format!(
+            "Create a fine-grained token at https://github.com/settings/personal-access-tokens/new\n  \
+             resource owner: {org}; organization permission \"Self-hosted runners\": Read and write; nothing else.\n  \
+             (A classic token needs the admin:org scope.)"
+        ),
+        Scope::Repo { owner, repo } => format!(
+            "Create a fine-grained token at https://github.com/settings/personal-access-tokens/new\n  \
+             resource owner: {owner}; repository {owner}/{repo}; permission \"Administration\": Read and write.\n  \
+             (A classic token needs the repo scope.)"
+        ),
+    }
+}
+
+async fn ask_token(
+    prompt: &mut dyn Prompt,
+    scope: &Scope,
+    api: &str,
+) -> Result<(Client, String), Error> {
+    prompt.say(&token_help(scope));
+    loop {
+        let token = prompt.secret("Token (input is hidden)")?.trim().to_owned();
+        if token.is_empty() {
+            if prompt.confirm("No token entered. Try again?", true)? {
+                continue;
+            }
+            return Err(Error::Cancelled);
+        }
+        let client = Client::with_base(api, Secret::new(token.clone()))
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        match check_token(&client, scope).await {
+            Ok(summary) => {
+                prompt.say(&format!("  ✓ {summary}"));
+                return Ok((client, token));
+            }
+            Err(why) => {
+                prompt.say(&format!("  ✗ {why}"));
+                if !prompt.confirm("Try another token?", true)? {
+                    return Err(Error::Cancelled);
+                }
+            }
+        }
+    }
+}
+
+/// Checks the token works and can manage runners in `scope`.
+async fn check_token(client: &Client, scope: &Scope) -> Result<String, String> {
+    let info = client.token_info().await.map_err(|e| match e {
+        github::Error::Fatal { status: 401, .. } => {
+            "GitHub rejected this token (bad credentials, expired or revoked).".to_owned()
+        }
+        e => format!("couldn't check the token: {e}"),
+    })?;
+    let where_ = match scope {
+        Scope::Org(o) => format!("organization {o}"),
+        Scope::Repo { owner, repo } => format!("repository {owner}/{repo}"),
+    };
+    let runners = client.list_runners(scope).await.map_err(|e| match e {
+        github::Error::Fatal { status: 403 | 404, .. } => format!(
+            "the token works ({}) but can't manage runners in {where_}. Check the resource owner and the permission above.",
+            info.login
+        ),
+        e => format!("couldn't list runners in {where_}: {e}"),
+    })?;
+    let mut s = format!(
+        "token for {} ({}) can manage runners in {where_} ({} registered)",
+        info.login,
+        kind(info.kind),
+        runners.len()
+    );
+    if let Some(exp) = info.expires {
+        let _ = write!(s, "; it expires {exp}");
+    }
+    Ok(s)
+}
+
+fn kind(k: TokenKind) -> &'static str {
+    match k {
+        TokenKind::Classic => "classic",
+        TokenKind::FineGrained => "fine-grained",
+        TokenKind::Other => "token",
+    }
+}
+
+async fn ask_runner_group(
+    prompt: &mut dyn Prompt,
+    client: &Client,
+    scope: &Scope,
+) -> Result<String, Error> {
+    let Scope::Org(org) = scope else {
+        return Ok("Default".into());
+    };
+    let groups: Vec<RunnerGroup> = match client.list_runner_groups(org).await {
+        Ok(g) if !g.is_empty() => g,
+        Ok(_) | Err(_) => {
+            prompt.say("  (couldn't list runner groups; using Default)");
+            return Ok("Default".into());
+        }
+    };
+    if let [only] = groups.as_slice() {
+        prompt.say(&format!(
+            "  Runner group: {} ({} repositories)",
+            only.name, only.visibility
+        ));
+        return Ok(only.name.clone());
+    }
+    let items: Vec<String> = groups
+        .iter()
+        .map(|g| format!("{} ({} repositories)", g.name, g.visibility))
+        .collect();
+    let default = groups.iter().position(|g| g.name == "Default").unwrap_or(0);
+    let i = prompt.select("Runner group", &items, default)?;
+    Ok(groups[i].name.clone())
+}
+
+/// A pool name from an org or repo name: lowercase letters, digits, '-'.
+#[must_use]
+pub fn suggest_name(scope: &Scope, taken: &[String]) -> String {
+    let raw = match scope {
+        Scope::Org(o) => o.as_str(),
+        Scope::Repo { repo, .. } => repo.as_str(),
+    };
+    let mut base: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    base.truncate(30);
+    if base.is_empty() {
+        base = "pool".into();
+    }
+    if !taken.contains(&base) {
+        return base;
+    }
+    let mut n = 2;
+    loop {
+        let candidate = format!("{base}-{n}");
+        if !taken.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn ask_pool_name(
+    prompt: &mut dyn Prompt,
+    scope: &Scope,
+    existing: &Existing,
+) -> Result<String, Error> {
+    let taken: Vec<String> = existing.pools.iter().map(|(n, _)| n.clone()).collect();
+    let suggested = suggest_name(scope, &taken);
+    loop {
+        let name = prompt.input("Pool name", &suggested)?.trim().to_owned();
+        if taken.contains(&name) {
+            prompt.say(&format!("  There's already a pool called {name}."));
+        } else if valid_name(&name) {
+            return Ok(name);
+        } else {
+            prompt.say("  Use lowercase letters, digits and '-', starting with a letter or digit.");
+        }
+    }
+}
+
+fn valid_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Splits "a, b c" into labels, dropping the defaults GitHub adds anyway.
+pub fn parse_labels(s: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for l in s
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|l| !l.is_empty())
+    {
+        if ["self-hosted", "linux", "x64", "arm64", "macos"]
+            .contains(&l.to_ascii_lowercase().as_str())
+        {
+            continue;
+        }
+        if !l
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            return Err(format!(
+                "label {l:?} can only use letters, digits, '-', '_' and '.'"
+            ));
+        }
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(l)) {
+            out.push(l.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+fn ask_labels(prompt: &mut dyn Prompt) -> Result<Vec<String>, Error> {
+    prompt.say("Runners always get the labels self-hosted, the OS and the architecture.");
+    loop {
+        let raw = prompt.input("Extra labels, comma-separated (Enter for none)", "")?;
+        match parse_labels(&raw) {
+            Ok(l) => return Ok(l),
+            Err(e) => prompt.say(&format!("  {e}")),
+        }
+    }
+}
+
+/// Half the CPU threads not already given to slots, between 1 and 8.
+#[must_use]
+pub fn suggest_slots(cpus: u32, existing_slots: u32) -> u32 {
+    (cpus.saturating_sub(existing_slots) / 2).clamp(1, 8)
+}
+
+fn ask_slots(prompt: &mut dyn Prompt, host: &dyn Host, existing: &Existing) -> Result<u32, Error> {
+    let (cpus, used) = (host.cpus(), existing.slots());
+    let suggested = suggest_slots(cpus, used);
+    prompt.say(&format!(
+        "This machine has {cpus} CPU threads{}. Each slot runs one job at a time.",
+        if used > 0 {
+            format!(" and already runs {used} slots")
+        } else {
+            String::new()
+        }
+    ));
+    loop {
+        let raw = prompt.input("How many slots (runners at once)?", &suggested.to_string())?;
+        match raw.trim().parse::<u32>() {
+            Ok(n) if (1..=64).contains(&n) => return Ok(n),
+            _ => prompt.say("  Enter a number from 1 to 64."),
+        }
+    }
+}
+
+fn ask_user(prompt: &mut dyn Prompt, host: &dyn Host, pool: &str) -> Result<(String, bool), Error> {
+    prompt.say("Jobs run as an unprivileged user of their own, not as you.");
+    let suggested = format!("aule-{pool}");
+    loop {
+        let name = prompt.input("Job user", &suggested)?.trim().to_owned();
+        if name.is_empty() || name == "root" {
+            prompt.say("  Pick an unprivileged user name.");
+            continue;
+        }
+        match host.user(&name) {
+            Some(u) => {
+                if let Some(why) = host.privileged(&u) {
+                    prompt.say(&format!(
+                        "  {name} can't run jobs: {why}. Pick another user."
+                    ));
+                    continue;
+                }
+                prompt.say(&format!(
+                    "  Using the existing user {name} (uid {}).",
+                    u.uid
+                ));
+                return Ok((name, false));
+            }
+            None => {
+                if prompt.confirm(&format!("User {name} doesn't exist. Create it?"), true)? {
+                    return Ok((name, true));
+                }
+            }
+        }
+    }
+}
+
+/// The `[pools.<name>]` table, as TOML text.
+#[must_use]
+pub fn pool_toml(a: &PoolAnswers, token_file: &Path) -> String {
+    let mut doc = toml_edit::DocumentMut::new();
+    insert_pool(&mut doc, a, token_file);
+    doc.to_string().trim().to_owned()
+}
+
+fn insert_pool(doc: &mut toml_edit::DocumentMut, a: &PoolAnswers, token_file: &Path) {
+    use toml_edit::{Array, InlineTable, Item, Table, value};
+    let mut t = Table::new();
+    let mut scope = InlineTable::new();
+    match &a.scope {
+        Scope::Org(o) => {
+            scope.insert("org", o.as_str().into());
+        }
+        Scope::Repo { owner, repo } => {
+            scope.insert("repo", format!("{owner}/{repo}").into());
+        }
+    }
+    t.insert("scope", value(scope));
+    let mut auth = InlineTable::new();
+    auth.insert("token_file", token_file.display().to_string().into());
+    t.insert("auth", value(auth));
+    t.insert("slots", value(i64::from(a.slots)));
+    if !a.labels.is_empty() {
+        t.insert(
+            "labels",
+            value(a.labels.iter().map(String::as_str).collect::<Array>()),
+        );
+    }
+    if a.runner_group != "Default" {
+        t.insert("runner_group", value(a.runner_group.as_str()));
+    }
+    t.insert("user", value(a.user.as_str()));
+    if a.docker {
+        t.insert("group", value("docker"));
+    }
+    let mut tools: Array = ["git", "bash"].into_iter().collect();
+    if a.docker {
+        tools.push("docker");
+    }
+    t.insert("require_tools", value(tools));
+    let mut caches = Array::new();
+    for (name, env) in [
+        ("toolcache", "RUNNER_TOOL_CACHE"),
+        ("cargo-target", "CARGO_TARGET_DIR"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| {
+        if *n == "toolcache" {
+            a.toolcache
+        } else {
+            a.cargo_cache
+        }
+    }) {
+        let mut c = InlineTable::new();
+        c.insert("name", name.into());
+        c.insert("env", env.into());
+        caches.push(c);
+    }
+    if !caches.is_empty() {
+        t.insert("caches", value(caches));
+    }
+    if doc.get("pools").is_none() {
+        let mut pools = Table::new();
+        pools.set_implicit(true);
+        doc.insert("pools", Item::Table(pools));
+    }
+    doc["pools"][&a.name] = Item::Table(t);
+}
+
+fn write_token(secrets: &Path, file: &Path, token: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(secrets)?;
+    std::fs::set_permissions(secrets, std::fs::Permissions::from_mode(0o700))?;
+    let tmp = file.with_extension("token.tmp");
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        std::io::Write::write_all(&mut f, format!("{token}\n").as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, file)
+}
+
+/// Adds the pool to the config (or writes a new one), keeping a backup and
+/// every comment. The result is validated; if it's invalid, the old file
+/// comes back.
+fn write_config(
+    path: &Path,
+    existing: &Existing,
+    a: &PoolAnswers,
+    token_file: &Path,
+    api: &str,
+) -> Result<(), Error> {
+    let mut doc: toml_edit::DocumentMut = if existing.file_exists && !existing.template {
+        existing
+            .text
+            .parse()
+            .map_err(|e: toml_edit::TomlError| Error::BadConfig(e.to_string()))?
+    } else {
+        let mut d: toml_edit::DocumentMut =
+            "# aulë: written by `aule init`. See SPEC.md §10 for every key.\n\
+             # Stopping waits this long for running jobs, then cuts them off.\n\
+             shutdown_grace = \"30m\"\n"
+                .parse()
+                .expect("static TOML");
+        d.set_implicit(false);
+        d
+    };
+    // A non-default API (GitHub Enterprise Server) has to stay with the pool.
+    if api != "https://api.github.com" && doc.get("api_url").is_none() {
+        doc.insert("api_url", toml_edit::value(api));
+    }
+    insert_pool(&mut doc, a, token_file);
+    let backup: Option<PathBuf> = if existing.file_exists {
+        let b = path.with_extension(format!("toml.bak-{}", unix_now()));
+        std::fs::copy(path, &b)?;
+        Some(b)
+    } else {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        None
+    };
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, doc.to_string())?;
+    std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
+    std::fs::rename(&tmp, path)?;
+    if let Err(e) = Config::load(path) {
+        if let Some(b) = backup {
+            std::fs::copy(&b, path)?;
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(Error::Invalid(e.to_string()));
+    }
+    Ok(())
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suggests_pool_names() {
+        assert_eq!(
+            suggest_name(&Scope::Org("SkepticDogSoftware".into()), &[]),
+            "skepticdogsoftware"
+        );
+        assert_eq!(
+            suggest_name(&Scope::Org("audit_RAMP".into()), &[]),
+            "audit-ramp"
+        );
+        let repo = Scope::Repo {
+            owner: "o".into(),
+            repo: "My.Site".into(),
+        };
+        assert_eq!(suggest_name(&repo, &["my-site".into()]), "my-site-2");
+    }
+
+    #[test]
+    fn parses_labels() {
+        assert_eq!(
+            parse_labels("gpu, big-disk  gpu").unwrap(),
+            ["gpu", "big-disk"]
+        );
+        assert_eq!(
+            parse_labels("self-hosted,Linux,X64").unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(parse_labels("bad/label").is_err());
+    }
+
+    #[test]
+    fn suggests_slots() {
+        assert_eq!(suggest_slots(12, 5), 3);
+        assert_eq!(suggest_slots(12, 0), 6);
+        assert_eq!(suggest_slots(4, 10), 1);
+        assert_eq!(suggest_slots(64, 0), 8);
+    }
+
+    #[test]
+    fn renders_a_pool_table() {
+        let a = PoolAnswers {
+            name: "audit".into(),
+            scope: Scope::Org("auditRAMP".into()),
+            runner_group: "Default".into(),
+            labels: vec![],
+            slots: 6,
+            user: "aule-audit".into(),
+            create_user: true,
+            docker: true,
+            toolcache: true,
+            cargo_cache: false,
+        };
+        let t = pool_toml(&a, Path::new("/etc/aule/secrets/audit.token"));
+        assert!(t.starts_with("[pools.audit]"), "{t}");
+        for want in [
+            r#"scope = { org = "auditRAMP" }"#,
+            r#"auth = { token_file = "/etc/aule/secrets/audit.token" }"#,
+            "slots = 6",
+            r#"group = "docker""#,
+            r#"require_tools = ["git", "bash", "docker"]"#,
+            r#"caches = [{ name = "toolcache", env = "RUNNER_TOOL_CACHE" }]"#,
+        ] {
+            assert!(t.contains(want), "missing {want:?} in:\n{t}");
+        }
+        assert!(!t.contains("runner_group") && !t.contains("labels"), "{t}");
+    }
+}
