@@ -5,6 +5,7 @@ pub mod config;
 pub mod daemon;
 pub mod doctor;
 pub mod github;
+pub mod init;
 pub mod ipc;
 pub mod runner;
 pub mod secret;

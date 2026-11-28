@@ -32,6 +32,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Add a pool of runners to this machine, step by step (run with sudo).
+    Init,
     /// Run the daemon in the foreground (what the service runs).
     Run,
     /// Show each pool's health and what each slot is doing.
@@ -65,6 +67,7 @@ enum Command {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Command::Init => init(&cli.config).await,
         Command::Run => run(&cli.config).await,
         Command::Status { json } => status(&cli.config, json).await,
         Command::Doctor { pool } => doctor_cmd(&cli.config, pool.as_deref()).await,
@@ -72,6 +75,17 @@ async fn main() -> ExitCode {
             control(&cli.config, Request::Drain { pool, force }).await
         }
         Command::Resume { pool } => control(&cli.config, Request::Resume { pool }).await,
+    }
+}
+
+async fn init(config: &Path) -> ExitCode {
+    match aule::init::run(&mut aule::init::Terminal, &aule::init::System, config, None).await {
+        Ok(done) if done.doctor_failures == 0 => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("aule: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 

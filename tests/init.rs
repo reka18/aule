@@ -1,0 +1,472 @@
+//! The `aule init` wizard end to end: scripted answers, a fake host, and a
+//! mock GitHub that the wizard's own `aule doctor` run also talks to.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use aule::config::{Config, JobUser};
+use aule::init::{self, Error, Host, Prompt, Service};
+use serde_json::json;
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// Answers given in order; every prompt and message is kept in `log`.
+struct Script {
+    answers: VecDeque<String>,
+    log: Vec<String>,
+}
+
+impl Script {
+    fn new(answers: &[&str]) -> Self {
+        Script {
+            answers: answers.iter().map(|s| (*s).to_owned()).collect(),
+            log: vec![],
+        }
+    }
+    fn next(&mut self, prompt: &str) -> String {
+        self.log.push(format!("? {prompt}"));
+        self.answers
+            .pop_front()
+            .unwrap_or_else(|| panic!("ran out of answers at {prompt:?}\n{}", self.log.join("\n")))
+    }
+    fn text(&self) -> String {
+        self.log.join("\n")
+    }
+}
+
+impl Prompt for Script {
+    fn select(&mut self, prompt: &str, items: &[String], default: usize) -> std::io::Result<usize> {
+        let a = self.next(prompt);
+        Ok(if a.is_empty() {
+            default
+        } else {
+            a.parse().expect("select index")
+        }
+        .min(items.len() - 1))
+    }
+    fn input(&mut self, prompt: &str, default: &str) -> std::io::Result<String> {
+        let a = self.next(prompt);
+        Ok(if a == "<default>" {
+            default.to_owned()
+        } else {
+            a
+        })
+    }
+    fn secret(&mut self, prompt: &str) -> std::io::Result<String> {
+        Ok(self.next(prompt))
+    }
+    fn confirm(&mut self, prompt: &str, default: bool) -> std::io::Result<bool> {
+        Ok(match self.next(prompt).as_str() {
+            "y" => true,
+            "n" => false,
+            _ => default,
+        })
+    }
+    fn say(&mut self, line: &str) {
+        self.log.push(line.to_owned());
+    }
+}
+
+struct FakeHost {
+    root: bool,
+    docker: bool,
+    service: Service,
+    created: RefCell<Vec<String>>,
+    started: RefCell<Vec<bool>>,
+}
+
+impl FakeHost {
+    fn new() -> Self {
+        FakeHost {
+            root: true,
+            docker: true,
+            service: Service::Inactive,
+            created: RefCell::default(),
+            started: RefCell::default(),
+        }
+    }
+}
+
+impl Host for FakeHost {
+    fn is_root(&self) -> bool {
+        self.root
+    }
+    fn user(&self, name: &str) -> Option<JobUser> {
+        match name {
+            "nobody" => Some(JobUser {
+                name: "nobody".into(),
+                uid: 65534,
+                gid: 65534,
+                home: "/nonexistent".into(),
+            }),
+            "admin-person" => Some(JobUser {
+                name: name.into(),
+                uid: 1000,
+                gid: 1000,
+                home: "/home/a".into(),
+            }),
+            _ => None,
+        }
+    }
+    fn privileged(&self, u: &JobUser) -> Option<String> {
+        (u.name == "admin-person").then(|| "it is in group sudo".into())
+    }
+    fn create_user(&self, name: &str) -> std::io::Result<()> {
+        self.created.borrow_mut().push(name.into());
+        Ok(())
+    }
+    fn docker_available(&self) -> bool {
+        self.docker
+    }
+    fn cpus(&self) -> u32 {
+        12
+    }
+    fn service(&self) -> Service {
+        self.service
+    }
+    fn start_service(&self, restart: bool) -> std::io::Result<()> {
+        self.started.borrow_mut().push(restart);
+        Ok(())
+    }
+}
+
+const GOOD: &str = "github_pat_good";
+const NO_PERMISSION: &str = "github_pat_other_org";
+
+/// GitHub for org `auditRAMP`: GOOD can manage runners, `NO_PERMISSION` can't,
+/// anything else is a bad token.
+async fn github() -> MockServer {
+    let s = MockServer::start().await;
+    for t in [GOOD, NO_PERMISSION] {
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .and(header("authorization", format!("Bearer {t}").as_str()))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header(
+                        "github-authentication-token-expiration",
+                        "2027-11-29 15:16:30 UTC",
+                    )
+                    .set_body_json(json!({"login": "reka18"})),
+            )
+            .mount(&s)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(401).set_body_json(json!({"message": "Bad credentials"})),
+        )
+        .mount(&s)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/orgs/auditRAMP/actions/runners"))
+        .and(header("authorization", format!("Bearer {GOOD}").as_str()))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"total_count": 0, "runners": []})),
+        )
+        .mount(&s)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/orgs/auditRAMP/actions/runners"))
+        .respond_with(
+            ResponseTemplate::new(403).set_body_json(
+                json!({"message": "Resource not accessible by personal access token"}),
+            ),
+        )
+        .mount(&s)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/orgs/auditRAMP/actions/runner-groups"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"runner_groups": [
+                {"id": 1, "name": "Default", "visibility": "all"}
+            ]})),
+        )
+        .mount(&s)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/actions/runner/releases/latest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "tag_name": "v2.338.2",
+            "body": "<!-- BEGIN SHA linux-x64 -->baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40<!-- END SHA linux-x64 -->\
+                     <!-- BEGIN SHA linux-arm64 -->670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945<!-- END SHA linux-arm64 -->"
+        })))
+        .mount(&s)
+        .await;
+    s
+}
+
+/// Org auditRAMP, token GOOD, default name, no labels, 4 slots, user nobody,
+/// docker yes, toolcache yes, cargo no, apply yes, then `last` for the
+/// start/restart question.
+fn happy(last: &str) -> Vec<&str> {
+    vec![
+        "0",
+        "auditRAMP",
+        GOOD,
+        "<default>",
+        "",
+        "4",
+        "nobody",
+        "y",
+        "y",
+        "n",
+        "y",
+        last,
+    ]
+}
+
+#[tokio::test]
+async fn a_fresh_setup_writes_the_config_and_token_and_starts_aule() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("aule.toml");
+    let host = FakeHost::new();
+    let mut s = Script::new(&happy("y"));
+    let done = init::run(&mut s, &host, &cfg, Some(&gh.uri()))
+        .await
+        .unwrap();
+    let log = s.text();
+    if std::env::var_os("AULE_SHOW_TRANSCRIPT").is_some() {
+        eprintln!("{log}");
+    }
+
+    assert_eq!(done.pool, "auditramp");
+    assert_eq!(done.doctor_failures, 0, "{log}");
+    assert_eq!(
+        *host.started.borrow(),
+        [false],
+        "should enable --now, not restart"
+    );
+    assert!(host.created.borrow().is_empty());
+    assert!(
+        log.contains(
+            "✓ token for reka18 (fine-grained) can manage runners in organization auditRAMP"
+        ),
+        "{log}"
+    );
+    assert!(
+        log.contains("Runner group: Default (all repositories)"),
+        "{log}"
+    );
+    assert!(log.contains("12 CPU threads"), "{log}");
+    assert!(log.contains("runs-on: [self-hosted]"), "{log}");
+
+    let token = dir.path().join("secrets/auditramp.token");
+    assert_eq!(
+        std::fs::read_to_string(&token).unwrap(),
+        format!("{GOOD}\n")
+    );
+    assert_eq!(
+        std::fs::metadata(&token).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(dir.path().join("secrets"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+
+    let c = Config::load(&cfg).unwrap();
+    let p = &c.pools["auditramp"];
+    assert_eq!(
+        (p.slots, p.user.as_deref(), p.group.as_deref()),
+        (4, Some("nobody"), Some("docker"))
+    );
+    assert_eq!(p.scope.org.as_deref(), Some("auditRAMP"));
+    assert_eq!(p.caches.len(), 1);
+    assert_eq!(
+        c.api_url,
+        gh.uri(),
+        "a non-default API must be kept in the config"
+    );
+}
+
+#[tokio::test]
+async fn a_bad_token_and_a_token_without_permission_are_explained_and_retried() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut answers = vec!["0", "auditRAMP", "ghp_wrong", "y", NO_PERMISSION, "y"];
+    answers.extend(happy("n").into_iter().skip(2));
+    let mut s = Script::new(&answers);
+    init::run(
+        &mut s,
+        &FakeHost::new(),
+        &dir.path().join("aule.toml"),
+        Some(&gh.uri()),
+    )
+    .await
+    .unwrap();
+    let log = s.text();
+    assert!(
+        log.contains("GitHub rejected this token (bad credentials"),
+        "{log}"
+    );
+    assert!(
+        log.contains("can't manage runners in organization auditRAMP"),
+        "{log}"
+    );
+    assert!(
+        log.contains("\"Self-hosted runners\": Read and write"),
+        "{log}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("secrets/auditramp.token"))
+            .unwrap()
+            .trim(),
+        GOOD
+    );
+}
+
+#[tokio::test]
+async fn adding_to_an_existing_config_keeps_its_comments_and_pools() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("aule.toml");
+    let before = "# my hand-written notes\nshutdown_grace = \"30m\"\n\n[pools.skeptic]  # the first pool\nscope = { org = \"SkepticDogSoftware\" }\nauth = { token_file = \"/etc/aule/secrets/skeptic.token\" }\nslots = 5\n";
+    std::fs::write(&cfg, before).unwrap();
+    let host = FakeHost {
+        service: Service::Active,
+        ..FakeHost::new()
+    };
+    let mut s = Script::new(&happy("y"));
+    init::run(&mut s, &host, &cfg, Some(&gh.uri()))
+        .await
+        .unwrap();
+    let after = std::fs::read_to_string(&cfg).unwrap();
+    assert!(after.starts_with("# my hand-written notes\n"), "{after}");
+    assert!(
+        after.contains("[pools.skeptic]  # the first pool"),
+        "{after}"
+    );
+    assert!(after.contains("[pools.auditramp]"), "{after}");
+    let c = Config::load(&cfg).unwrap();
+    assert_eq!(c.pools.len(), 2);
+    assert!(s.text().contains("already runs 5 slots"), "{}", s.text());
+    assert_eq!(
+        *host.started.borrow(),
+        [true],
+        "a running aulë is restarted"
+    );
+    let backups = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("aule.toml.bak-")
+        })
+        .count();
+    assert_eq!(backups, 1);
+}
+
+#[tokio::test]
+async fn the_example_config_from_install_sh_is_replaced_not_added_to() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("aule.toml");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/aule.toml.example"),
+        &cfg,
+    )
+    .unwrap();
+    let mut s = Script::new(&happy("n"));
+    init::run(&mut s, &FakeHost::new(), &cfg, Some(&gh.uri()))
+        .await
+        .unwrap();
+    let c = Config::load(&cfg).unwrap();
+    assert_eq!(c.pools.keys().collect::<Vec<_>>(), ["auditramp"]);
+}
+
+#[tokio::test]
+async fn a_missing_user_is_created_and_a_privileged_one_refused() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let host = FakeHost {
+        docker: false,
+        ..FakeHost::new()
+    };
+    // No docker question when Docker isn't installed.
+    let answers = [
+        "0",
+        "auditRAMP",
+        GOOD,
+        "<default>",
+        "",
+        "2",
+        "admin-person",
+        "aule-new",
+        "y",
+        "y",
+        "n",
+        "y",
+    ];
+    let mut s = Script::new(&answers);
+    let done = init::run(
+        &mut s,
+        &host,
+        &dir.path().join("aule.toml"),
+        Some(&gh.uri()),
+    )
+    .await
+    .unwrap();
+    let log = s.text();
+    assert!(
+        log.contains("admin-person can't run jobs: it is in group sudo"),
+        "{log}"
+    );
+    assert_eq!(*host.created.borrow(), ["aule-new"]);
+    // aule-new doesn't really exist here, so the doctor run reports it,
+    // and the wizard doesn't start a service that would fail.
+    assert!(done.doctor_failures > 0);
+    assert!(host.started.borrow().is_empty());
+    assert!(log.contains("Fix the failed checks"), "{log}");
+}
+
+#[tokio::test]
+async fn declining_the_summary_changes_nothing() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut answers = happy("y");
+    answers[10] = "n"; // "Apply these changes?"
+    answers.truncate(11);
+    let mut s = Script::new(&answers);
+    let err = init::run(
+        &mut s,
+        &FakeHost::new(),
+        &dir.path().join("aule.toml"),
+        Some(&gh.uri()),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::Cancelled));
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        0,
+        "something was written"
+    );
+}
+
+#[tokio::test]
+async fn it_refuses_to_run_without_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = FakeHost {
+        root: false,
+        ..FakeHost::new()
+    };
+    let err = init::run(
+        &mut Script::new(&[]),
+        &host,
+        &dir.path().join("aule.toml"),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("sudo aule init"));
+}

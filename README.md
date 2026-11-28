@@ -2,23 +2,22 @@
 
 Keeps a fixed number of GitHub Actions self-hosted runners ready on machines you own, on Linux and macOS. Each runner is ephemeral and single-use, gets a clean workspace, and runs under a dedicated, unprivileged user. You install one Rust binary with `cargo`, `brew` or `apt`.
 
-Status: **v0.1 in progress** (Linux). The design is in [SPEC.md](SPEC.md).
+Status: **v0.1** (Linux). The design and roadmap are in [SPEC.md](SPEC.md).
 
 ## Install (Linux, from source)
 
 ```sh
 cargo build --release
-sudo bash packaging/install.sh          # binary, systemd unit, /etc/aule, group `aule`
-sudo $EDITOR /etc/aule/aule.toml         # see packaging/aule.toml.example
-sudo install -m 600 /dev/stdin /etc/aule/secrets/example.token <<< "$TOKEN"
-sudo aule doctor                         # checks the config, token, GitHub access, users and tools
-sudo systemctl enable --now aule
-aule status                              # as root, or as a member of group `aule`
+sudo bash packaging/install.sh     # binary, systemd unit, /etc/aule, group `aule`
+sudo aule init                     # step-by-step: adds a pool, then starts aulë
+aule status                        # as root, or as a member of group `aule`
 ```
 
-Or, for the binary alone: `cargo install --locked --git https://github.com/reka18/aule`.
+`aule init` asks where the runners should register (an organization or one repository) and checks your token against GitHub straight away. If the token can't manage runners, it says which permission is missing. It then asks for a pool name, labels, the number of slots, the job user (and creates it), whether jobs need Docker, and which caches to keep. Before changing anything it shows exactly what it will write. It finishes by running `aule doctor` on the new pool and starting aulë. Run it again to add another pool.
 
 A pool's token needs to manage self-hosted runners. For a fine-grained token that's organization permission "Self-hosted runners: read and write" for an org pool, or repository "Administration: read and write" for a repo pool. A classic token needs `admin:org` or `repo`. Jobs never see the token: each runner gets a single-use just-in-time configuration instead.
+
+To set things up by hand instead, edit `/etc/aule/aule.toml` (see `packaging/aule.toml.example`), put each token in `/etc/aule/secrets/` with mode 600, and run `sudo aule doctor`. For the binary alone: `cargo install --locked --git https://github.com/reka18/aule`.
 
 ## Use
 
