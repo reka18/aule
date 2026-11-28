@@ -161,6 +161,21 @@ async fn github() -> MockServer {
         )
         .mount(&s)
         .await;
+    for typed in ["auditRAMP", "auditramp"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/orgs/{typed}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"login": "auditRAMP"})))
+            .mount(&s)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/orgs/auditramp/actions/runners"))
+        .and(header("authorization", format!("Bearer {GOOD}").as_str()))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"total_count": 0, "runners": []})),
+        )
+        .mount(&s)
+        .await;
     Mock::given(method("GET"))
         .and(path("/orgs/auditRAMP/actions/runners"))
         .and(header("authorization", format!("Bearer {GOOD}").as_str()))
@@ -427,6 +442,26 @@ async fn a_missing_user_is_created_and_a_privileged_one_refused() {
     assert!(done.doctor_failures > 0);
     assert!(host.started.borrow().is_empty());
     assert!(log.contains("Fix the failed checks"), "{log}");
+}
+
+#[tokio::test]
+async fn the_org_is_saved_as_github_spells_it() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("aule.toml");
+    let mut answers = happy("n");
+    answers[1] = "auditramp";
+    let mut s = Script::new(&answers);
+    init::run(&mut s, &FakeHost::new(), &cfg, Some(&gh.uri()))
+        .await
+        .unwrap();
+    assert!(
+        s.text().contains("(GitHub spells it auditRAMP)"),
+        "{}",
+        s.text()
+    );
+    let c = Config::load(&cfg).unwrap();
+    assert_eq!(c.pools["auditramp"].scope.org.as_deref(), Some("auditRAMP"));
 }
 
 #[tokio::test]
