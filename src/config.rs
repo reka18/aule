@@ -29,6 +29,15 @@ pub struct Config {
     pub runner_version: String,
     #[serde(default = "six_hours", deserialize_with = "duration")]
     pub shutdown_grace: Duration,
+    /// The control socket `aule status` and `aule drain` talk to.
+    #[serde(default = "default_socket")]
+    pub socket: PathBuf,
+    /// GitHub's API root; set it for GitHub Enterprise Server.
+    #[serde(default = "default_api_url")]
+    pub api_url: String,
+    /// Where `actions/runner` tarballs come from (a mirror, or GHES).
+    #[serde(default = "default_download_url")]
+    pub download_url: String,
     #[serde(default)]
     pub alerts: Alerts,
     #[serde(default)]
@@ -99,6 +108,15 @@ fn auto() -> String {
 }
 fn default_state_dir() -> PathBuf {
     "/var/lib/aule".into()
+}
+fn default_socket() -> PathBuf {
+    "/run/aule/aule.sock".into()
+}
+fn default_api_url() -> String {
+    "https://api.github.com".into()
+}
+fn default_download_url() -> String {
+    crate::github::DOWNLOAD_BASE.into()
 }
 fn latest() -> String {
     "latest".into()
@@ -205,6 +223,20 @@ impl Config {
             p.push(format!(
                 "runner_version {:?} must be \"latest\" or a version like \"2.338.2\"",
                 self.runner_version
+            ));
+        }
+        for (key, url) in [
+            ("api_url", &self.api_url),
+            ("download_url", &self.download_url),
+        ] {
+            if !url.starts_with("https://") && !url.starts_with("http://") {
+                p.push(format!("{key} {url:?} must be an http(s) URL"));
+            }
+        }
+        if !self.socket.is_absolute() {
+            p.push(format!(
+                "socket {} must be an absolute path",
+                self.socket.display()
             ));
         }
         if !self.state_dir.is_absolute() {

@@ -2,7 +2,10 @@
 //! machines you own. See `SPEC.md` for the design.
 
 pub mod config;
+pub mod daemon;
+pub mod doctor;
 pub mod github;
+pub mod ipc;
 pub mod runner;
 pub mod secret;
 pub mod slot;
