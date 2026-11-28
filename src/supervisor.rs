@@ -104,6 +104,8 @@ pub enum Health {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Problem {
+    /// Getting a runner install failed; cleared once an install succeeds.
+    Install(String),
     Slot(String),
     Fatal(String),
 }
@@ -241,15 +243,11 @@ async fn slot_loop<A: PoolApi>(s: Arc<Shared<A>>, spec: SlotSpec, mut stop: watc
             Ok(i) => i,
             Err(e) => {
                 let wait = match &e {
-                    InstallError::GitHub(g) if g.is_fatal() => {
-                        set_problem(&s, index, Some(Problem::Fatal(e.to_string())));
-                        t.fatal_retry
+                    InstallError::GitHub(g) => {
+                        github_wait(&s, index, g, Problem::Install, &mut backoff)
                     }
-                    InstallError::GitHub(github::Error::RateLimited { retry_after }) => {
-                        *retry_after
-                    }
-                    _ => {
-                        set_problem(&s, index, Some(Problem::Slot(e.to_string())));
+                    InstallError::Dist(_) => {
+                        set_problem(&s, index, Some(Problem::Install(e.to_string())));
                         backoff.next()
                     }
                 };
@@ -260,6 +258,9 @@ async fn slot_loop<A: PoolApi>(s: Arc<Shared<A>>, spec: SlotSpec, mut stop: watc
             }
         };
         force_refresh = false;
+        if matches!(lock(&s.problems).get(&index), Some(Problem::Install(_))) {
+            set_problem(&s, index, None);
+        }
         if outdated.as_deref() == Some(install.version.as_str()) {
             let why = format!(
                 "runner {} is deprecated and no newer release is available",
@@ -303,17 +304,7 @@ async fn slot_loop<A: PoolApi>(s: Arc<Shared<A>>, spec: SlotSpec, mut stop: watc
             }
             Err(slot::Error::GitHub(e)) => {
                 lock(&s.stats).errors += 1;
-                let wait = match &e {
-                    github::Error::Fatal { .. } => {
-                        set_problem(&s, index, Some(Problem::Fatal(e.to_string())));
-                        t.fatal_retry
-                    }
-                    github::Error::RateLimited { retry_after } => *retry_after,
-                    _ => {
-                        set_problem(&s, index, Some(Problem::Slot(e.to_string())));
-                        backoff.next()
-                    }
-                };
+                let wait = github_wait(&s, index, &e, Problem::Slot, &mut backoff);
                 warn!(%pool, slot = index, "GitHub: {e}");
                 wait_or_stop(&mut stop, wait).await;
             }
@@ -326,6 +317,29 @@ async fn slot_loop<A: PoolApi>(s: Arc<Shared<A>>, spec: SlotSpec, mut stop: watc
         }
     }
     set_problem(&s, index, None);
+}
+
+/// Records a GitHub error as the slot's problem and says how long to wait:
+/// slowly after a fatal one, as told after a rate limit, otherwise backoff.
+/// `other` wraps a non-fatal error's message (install or slot problem).
+fn github_wait<A>(
+    s: &Shared<A>,
+    index: u32,
+    e: &github::Error,
+    other: fn(String) -> Problem,
+    backoff: &mut Backoff,
+) -> Duration {
+    match e {
+        github::Error::Fatal { .. } => {
+            set_problem(s, index, Some(Problem::Fatal(e.to_string())));
+            s.pool.timing.fatal_retry
+        }
+        github::Error::RateLimited { retry_after } => *retry_after,
+        _ => {
+            set_problem(s, index, Some(other(e.to_string())));
+            backoff.next()
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -398,7 +412,7 @@ fn set_problem<A>(s: &Shared<A>, index: u32, p: Option<Problem>) {
                     format!(
                         "slot {i}: {}",
                         match p {
-                            Problem::Slot(m) | Problem::Fatal(m) => m,
+                            Problem::Install(m) | Problem::Slot(m) | Problem::Fatal(m) => m,
                         }
                     )
                 })

@@ -280,7 +280,10 @@ impl Store {
     }
 
     /// Deletes verified installs other than the newest `keep` and any in
-    /// `in_use`, plus abandoned staging directories. Returns what it removed.
+    /// `in_use`, plus staging directories abandoned by earlier processes.
+    /// This process's own staging directories may be installs in progress
+    /// (another slot's `ensure`), so they're never touched. Returns the
+    /// versions it removed.
     pub fn prune(&self, keep: usize, in_use: &[&str]) -> Result<Vec<String>, Error> {
         let installed = self.installed()?;
         let cutoff = installed.len().saturating_sub(keep);
@@ -293,7 +296,7 @@ impl Store {
         }
         if let Ok(entries) = std::fs::read_dir(&self.root) {
             for e in entries.flatten() {
-                if e.file_name().to_string_lossy().starts_with(".staging-") {
+                if is_abandoned_staging(&e.file_name().to_string_lossy()) {
                     let _ = std::fs::remove_dir_all(e.path());
                 }
             }
@@ -313,6 +316,15 @@ fn extract(tarball: &Path, dest: &Path, asset: &str) -> Result<(), Error> {
         asset: asset.to_owned(),
         reason: e.to_string(),
     })
+}
+
+/// A `.staging-{pid}-{n}` directory from a process other than this one.
+fn is_abandoned_staging(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(".staging-") else {
+        return false;
+    };
+    let pid = rest.split('-').next().and_then(|p| p.parse::<u32>().ok());
+    pid != Some(std::process::id())
 }
 
 fn staging_name() -> String {

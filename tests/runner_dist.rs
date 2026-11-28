@@ -228,3 +228,45 @@ async fn ignores_a_half_finished_install() {
         [] as [aule::runner::dist::Installed; 0]
     );
 }
+
+#[tokio::test]
+async fn prune_never_removes_an_install_still_in_progress() {
+    // Regression: two slots installing at once; the first to finish pruned
+    // the other's staging directory mid-extract ("missing run.sh").
+    let server = MockServer::start().await;
+    let (fast, slow) = (runner_tarball(), runner_tarball());
+    serve(&server, "2.338.2", fast.clone(), 1).await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/v2.339.0/actions-runner-{PLATFORM}-2.339.0.tar.gz"
+        )))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(slow.clone())
+                .set_delay(std::time::Duration::from_millis(500)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::with(dir.path(), PLATFORM, &server.uri());
+
+    let slow_install = tokio::spawn({
+        let store = store.clone();
+        let rel = release("2.339.0", Some(sha(&slow)));
+        async move { store.ensure(&rel).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await; // slow one is staging now
+    store
+        .ensure(&release("2.338.2", Some(sha(&fast))))
+        .await
+        .unwrap();
+    store.prune(1, &[]).unwrap();
+
+    let installed = slow_install
+        .await
+        .unwrap()
+        .expect("in-progress install was pruned");
+    assert_eq!(installed.version, "2.339.0");
+    assert!(installed.run_script().is_file());
+}
