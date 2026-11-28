@@ -4,7 +4,7 @@
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use crate::config::{Config, JobUser, PoolPlan, SystemUsers};
+use crate::config::{Config, JobUser, PoolPlan, SystemUsers, UserDb};
 use crate::github::{Client, Scope, TokenKind};
 use crate::runner::dist;
 use crate::secret::Secret;
@@ -293,12 +293,34 @@ fn user_check(pool: &str, plan: &PoolPlan, cfg: &Config) -> Check {
             ),
         );
     }
-    user_privileges(&what, &plan.user, |g| {
+    // The account as it is, not as planned: a pool's `group` replaces the
+    // gid jobs run with, and is judged separately below.
+    let account = SystemUsers
+        .lookup(&plan.user.name)
+        .unwrap_or_else(|| plan.user.clone());
+    let lookup = |g: &str| {
         nix::unistd::Group::from_name(g)
             .ok()
             .flatten()
             .map(|g| (g.gid.as_raw(), g.mem))
-    })
+    };
+    let own = user_privileges(&what, &account, lookup);
+    match &cfg.pools[pool].group {
+        Some(g) if own.status != Status::Fail && PRIVILEGED_GROUPS.contains(&g.as_str()) => check(
+            Status::Warn,
+            what,
+            format!(
+                "{}; jobs run with group {g}, which is root-equivalent (set by `group` in the config)",
+                own.detail
+            ),
+        ),
+        Some(g) if own.status != Status::Fail => check(
+            Status::Pass,
+            what,
+            format!("{}; jobs run with group {g}", own.detail),
+        ),
+        _ => own,
+    }
 }
 
 /// Fails a job user that is root or in a group that grants root.
