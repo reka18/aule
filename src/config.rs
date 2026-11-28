@@ -65,6 +65,10 @@ pub struct PoolConfig {
     /// The Unix user jobs run as. Unset: aulë's own user (for trying it out
     /// unprivileged; a real install always sets this).
     pub user: Option<String>,
+    /// Run jobs with this primary group instead of the user's own, e.g.
+    /// `"docker"` for pools whose jobs drive Docker. Root-equivalent for
+    /// `docker`; `aule doctor` says so.
+    pub group: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
@@ -327,6 +331,11 @@ fn pool_problems(
             "name_prefix {prefix:?} is also used by pools.{other}; runner names would collide"
         )));
     }
+    if let Some(g) = &pool.group
+        && (g.is_empty() || g.contains(char::is_whitespace) || g.contains(':'))
+    {
+        p.push(at(format!("group {g:?} isn't a valid group name")));
+    }
     for k in pool.env.keys() {
         if matches!(k.as_str(), "PATH" | "HOME" | "USER" | "LOGNAME") {
             p.push(at(format!(
@@ -413,6 +422,8 @@ pub trait UserDb {
     fn lookup(&self, name: &str) -> Option<JobUser>;
     /// The user aulë itself runs as, for pools without `user`.
     fn current(&self) -> Option<JobUser>;
+    /// A group's gid, for a pool's `group`.
+    fn group_gid(&self, name: &str) -> Option<u32>;
 }
 
 /// The system's user database.
@@ -427,6 +438,12 @@ impl UserDb for SystemUsers {
             gid: u.gid.as_raw(),
             home: u.dir,
         })
+    }
+    fn group_gid(&self, name: &str) -> Option<u32> {
+        nix::unistd::Group::from_name(name)
+            .ok()
+            .flatten()
+            .map(|g| g.gid.as_raw())
     }
     fn current(&self) -> Option<JobUser> {
         let u = nix::unistd::User::from_uid(nix::unistd::Uid::current())
@@ -484,13 +501,21 @@ impl Config {
                     .current()
                     .ok_or_else(|| format!("pools.{name}: can't look up aulë's own user")),
             };
-            let user = match user {
+            let mut user = match user {
                 Ok(u) => u,
                 Err(e) => {
                     problems.push(e);
                     continue;
                 }
             };
+            if let Some(g) = &pool.group {
+                if let Some(gid) = users.group_gid(g) {
+                    user.gid = gid;
+                } else {
+                    problems.push(format!("pools.{name}: group {g:?} doesn't exist"));
+                    continue;
+                }
+            }
             let scope = match (&pool.scope.org, &pool.scope.repo) {
                 (Some(o), _) => Scope::Org(o.clone()),
                 (None, Some(r)) => {
@@ -652,6 +677,9 @@ user   = "aule-web"
         fn current(&self) -> Option<JobUser> {
             self.lookup("aule-web")
         }
+        fn group_gid(&self, name: &str) -> Option<u32> {
+            (name == "docker").then_some(984)
+        }
     }
 
     fn parse(s: &str) -> Config {
@@ -774,6 +802,19 @@ name_prefix = "same"
             "{:?}",
             c.problems()
         );
+    }
+
+    #[test]
+    fn a_pool_group_becomes_the_jobs_primary_group() {
+        let c = parse(
+            "[pools.a]\nscope = { org = \"x\" }\nauth = { token_file = \"/t\" }\nslots = 1\nuser = \"aule-web\"\ngroup = \"docker\"\n",
+        );
+        let plans = c.plan("abc123", &FakeUsers).unwrap();
+        assert_eq!(plans[0].spec.slots[0].run_as, Some((1002, 984)));
+        let c = parse(
+            "[pools.a]\nscope = { org = \"x\" }\nauth = { token_file = \"/t\" }\nslots = 1\ngroup = \"nogroup-xyz\"\n",
+        );
+        assert!(c.plan("abc123", &FakeUsers).unwrap_err()[0].contains("doesn't exist"));
     }
 
     #[test]
