@@ -45,9 +45,29 @@ fn check(status: Status, what: impl Into<String>, detail: impl Into<String>) -> 
 /// Groups that give a job user root, or the equivalent (SPEC §9).
 const PRIVILEGED_GROUPS: &[&str] = &["sudo", "admin", "wheel", "docker", "adm", "root"];
 
-/// Runs every check for `pool` (or all pools). Never errors: a problem is a
-/// failed check.
-pub async fn run(config_path: &Path, pool: Option<&str>) -> Vec<Check> {
+/// What the checks look up on the machine, so tests can supply their own.
+pub trait Env {
+    /// The accounts and groups job users are checked against.
+    fn users(&self) -> &dyn UserDb;
+    /// Where `tool` is on `path` (a `:`-separated PATH), if it's there.
+    fn find_tool(&self, tool: &str, path: &str) -> Option<PathBuf> {
+        find_in_path(tool, path)
+    }
+}
+
+/// This machine.
+pub struct SystemEnv;
+
+impl Env for SystemEnv {
+    fn users(&self) -> &dyn UserDb {
+        &SystemUsers
+    }
+}
+
+/// Runs every check for `pool` (or all pools) against `env`. Never errors:
+/// a problem is a failed check.
+pub async fn run(config_path: &Path, pool: Option<&str>, env: &dyn Env) -> Vec<Check> {
+    let users = env.users();
     let mut out = Vec::new();
     let cfg = match Config::load(config_path) {
         Ok(c) => {
@@ -89,7 +109,7 @@ pub async fn run(config_path: &Path, pool: Option<&str>) -> Vec<Check> {
     } else {
         cfg.host_id.clone()
     };
-    let plans = match cfg.plan(&host_id, &SystemUsers) {
+    let plans = match cfg.plan(&host_id, users) {
         Ok(p) => p,
         Err(problems) => {
             for p in problems {
@@ -114,8 +134,8 @@ pub async fn run(config_path: &Path, pool: Option<&str>) -> Vec<Check> {
             release_checked = true;
         }
         github_checks(&client, plan, &mut out).await;
-        out.push(user_check(name, plan, &cfg));
-        out.extend(tool_checks(name, plan));
+        out.push(user_check(name, plan, &cfg, users));
+        out.extend(tool_checks(name, plan, env));
     }
     out
 }
@@ -281,7 +301,7 @@ async fn release_check(client: &Client, cfg: &Config, platform: &str) -> Check {
     }
 }
 
-fn user_check(pool: &str, plan: &PoolPlan, cfg: &Config) -> Check {
+fn user_check(pool: &str, plan: &PoolPlan, cfg: &Config, users: &dyn UserDb) -> Check {
     let what = format!("{pool}: job user");
     if cfg.pools[pool].user.is_none() {
         return check(
@@ -295,16 +315,10 @@ fn user_check(pool: &str, plan: &PoolPlan, cfg: &Config) -> Check {
     }
     // The account as it is, not as planned: a pool's `group` replaces the
     // gid jobs run with, and is judged separately below.
-    let account = SystemUsers
+    let account = users
         .lookup(&plan.user.name)
         .unwrap_or_else(|| plan.user.clone());
-    let lookup = |g: &str| {
-        nix::unistd::Group::from_name(g)
-            .ok()
-            .flatten()
-            .map(|g| (g.gid.as_raw(), g.mem))
-    };
-    let own = user_privileges(&what, &account, lookup);
+    let own = user_privileges(&what, &account, |g| users.group(g));
     match &cfg.pools[pool].group {
         Some(g) if own.status != Status::Fail && PRIVILEGED_GROUPS.contains(&g.as_str()) => check(
             Status::Warn,
@@ -354,14 +368,14 @@ fn user_privileges(
     }
 }
 
-fn tool_checks(pool: &str, plan: &PoolPlan) -> Vec<Check> {
+fn tool_checks(pool: &str, plan: &PoolPlan, env: &dyn Env) -> Vec<Check> {
     let Some(slot) = plan.spec.slots.first() else {
         return vec![];
     };
     let path = slot.env.get("PATH").cloned().unwrap_or_default();
     plan.require_tools
         .iter()
-        .map(|tool| match find_in_path(tool, &path) {
+        .map(|tool| match env.find_tool(tool, &path) {
             Some(p) => check(
                 Status::Pass,
                 format!("{pool}: tool {tool}"),
@@ -393,7 +407,9 @@ fn disk_check(state_dir: &Path) -> Check {
     }
     match nix::sys::statvfs::statvfs(dir) {
         Ok(s) => {
-            let free = s.blocks_available() * s.fragment_size();
+            // The field types differ by OS (u64 on Linux, u32 blocks on macOS).
+            #[allow(clippy::useless_conversion)]
+            let free = u64::from(s.blocks_available()) * u64::from(s.fragment_size());
             let gib = free / (1 << 30);
             let status = match gib {
                 0..=1 => Status::Fail,

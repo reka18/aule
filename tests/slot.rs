@@ -143,7 +143,11 @@ exit 0"#
         "aulë's environment leaked into the runner: {seen}"
     );
     assert!(
-        seen.contains(&format!("pwd={}", f.spec.root().display())),
+        // macOS reports /var/folders/... as /private/var/folders/...
+        seen.contains(&format!(
+            "pwd={}",
+            std::fs::canonicalize(f.spec.root()).unwrap().display()
+        )),
         "{seen}"
     );
     let log = read(&f.spec.dir.join("runner.log"));

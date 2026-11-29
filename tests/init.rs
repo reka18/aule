@@ -4,9 +4,10 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use aule::config::{Config, JobUser};
+use aule::config::{Config, JobUser, UserDb};
+use aule::doctor;
 use aule::init::{self, Error, Host, Prompt, Service};
 use serde_json::json;
 use wiremock::matchers::{header, method, path};
@@ -89,11 +90,12 @@ impl FakeHost {
     }
 }
 
-impl Host for FakeHost {
-    fn is_root(&self) -> bool {
-        self.root
-    }
-    fn user(&self, name: &str) -> Option<JobUser> {
+/// The accounts the tests know, so they don't depend on the machine's own
+/// users and groups (macOS has no `docker` group, for one).
+struct FakeUsers;
+
+impl UserDb for FakeUsers {
+    fn lookup(&self, name: &str) -> Option<JobUser> {
         match name {
             "nobody" => Some(JobUser {
                 name: "nobody".into(),
@@ -109,6 +111,41 @@ impl Host for FakeHost {
             }),
             _ => None,
         }
+    }
+    fn current(&self) -> Option<JobUser> {
+        Some(JobUser {
+            name: "aule".into(),
+            uid: 990,
+            gid: 990,
+            home: "/var/lib/aule".into(),
+        })
+    }
+    fn group(&self, name: &str) -> Option<(u32, Vec<String>)> {
+        (name == "docker").then(|| (984, Vec::new()))
+    }
+}
+
+/// A machine with the fake accounts where every tool is installed.
+struct FakeEnv;
+
+impl doctor::Env for FakeEnv {
+    fn users(&self) -> &dyn UserDb {
+        &FakeUsers
+    }
+    fn find_tool(&self, tool: &str, _path: &str) -> Option<PathBuf> {
+        Some(Path::new("/fake/bin").join(tool))
+    }
+}
+
+impl Host for FakeHost {
+    fn is_root(&self) -> bool {
+        self.root
+    }
+    fn user(&self, name: &str) -> Option<JobUser> {
+        FakeUsers.lookup(name)
+    }
+    fn doctor_env(&self) -> &dyn doctor::Env {
+        &FakeEnv
     }
     fn privileged(&self, u: &JobUser) -> Option<String> {
         (u.name == "admin-person").then(|| "it is in group sudo".into())
@@ -207,7 +244,8 @@ async fn github() -> MockServer {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "tag_name": "v2.338.2",
             "body": "<!-- BEGIN SHA linux-x64 -->baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40<!-- END SHA linux-x64 -->\
-                     <!-- BEGIN SHA linux-arm64 -->670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945<!-- END SHA linux-arm64 -->"
+                     <!-- BEGIN SHA linux-arm64 -->670adb2f268fe21dcbb58b3db0e0aa9d5b3bddfe2c651481336e561ff86de945<!-- END SHA linux-arm64 -->\
+                     <!-- BEGIN SHA osx-arm64 -->25a065af409ffa317ab4d5a3b614dd15fc9c40f2172bc1b35a1b1258e919a388<!-- END SHA osx-arm64 -->"
         })))
         .mount(&s)
         .await;

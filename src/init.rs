@@ -82,6 +82,8 @@ pub enum Service {
 pub trait Host {
     fn is_root(&self) -> bool;
     fn user(&self, name: &str) -> Option<JobUser>;
+    /// What `aule doctor` checks the new pool against.
+    fn doctor_env(&self) -> &dyn doctor::Env;
     /// Whether `user` is root or in a group that grants root.
     fn privileged(&self, user: &JobUser) -> Option<String>;
     fn create_user(&self, name: &str) -> std::io::Result<()>;
@@ -103,6 +105,9 @@ impl Host for System {
     }
     fn user(&self, name: &str) -> Option<JobUser> {
         config::UserDb::lookup(&config::SystemUsers, name)
+    }
+    fn doctor_env(&self) -> &dyn doctor::Env {
+        &doctor::SystemEnv
     }
     fn privileged(&self, user: &JobUser) -> Option<String> {
         if user.uid == 0 {
@@ -366,7 +371,7 @@ async fn finish(
     a: &PoolAnswers,
 ) -> Result<Done, Error> {
     prompt.say("\nChecking the new pool (aule doctor):");
-    let checks = doctor::run(config_path, Some(&a.name)).await;
+    let checks = doctor::run(config_path, Some(&a.name), host.doctor_env()).await;
     for c in &checks {
         prompt.say(&format!("  {c}"));
     }
