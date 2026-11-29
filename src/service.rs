@@ -1,7 +1,7 @@
 //! The OS-specific parts of setting aulë up: creating a job user, and
 //! running aulë as a system service (systemd on Linux, launchd on macOS).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Whether aulë's system service is installed and running.
@@ -174,6 +174,158 @@ pub fn start(restart: bool) -> std::io::Result<()> {
     }
 }
 
+/// The systemd unit and launchd plist that ship in `packaging/`, as
+/// `packaging/install.sh` installs them: for `/usr/local/bin/aule`.
+pub const SYSTEMD_UNIT: &str = include_str!("../packaging/systemd/aule.service");
+pub const LAUNCHD_PLIST: &str = include_str!("../packaging/launchd/io.github.reka18.aule.plist");
+const TEMPLATE_BINARY: &str = "/usr/local/bin/aule";
+
+/// Where `aule init` writes the service definition.
+#[cfg(target_os = "macos")]
+pub const DEFINITION: &str = PLIST;
+#[cfg(not(target_os = "macos"))]
+pub const DEFINITION: &str = "/etc/systemd/system/aule.service";
+
+/// The path the service should run aulë from: this binary's, except that a
+/// Homebrew install's versioned Cellar path becomes Homebrew's `opt` link
+/// for it, which follows upgrades.
+pub fn service_binary() -> std::io::Result<PathBuf> {
+    Ok(stable_path(&std::env::current_exe()?))
+}
+
+/// `<prefix>/Cellar/aule/<version>/bin/aule` → `<prefix>/opt/aule/bin/aule`;
+/// any other path as it is.
+#[must_use]
+pub fn stable_path(exe: &Path) -> PathBuf {
+    let s = exe.to_string_lossy();
+    if let Some(i) = s.find("/Cellar/aule/") {
+        let rest = &s[i + "/Cellar/aule/".len()..];
+        if let Some(j) = rest.find('/').filter(|&j| j > 0) {
+            return PathBuf::from(format!("{}/opt/aule{}", &s[..i], &rest[j..]));
+        }
+    }
+    exe.to_path_buf()
+}
+
+/// `template` (`SYSTEMD_UNIT` or `LAUNCHD_PLIST`) for the binary at `exe`.
+/// Only plain absolute paths are taken (letters, digits, `/._+-@`), so
+/// nothing in them needs quoting in a unit file or escaping in XML.
+pub fn render(template: &str, exe: &Path) -> std::io::Result<String> {
+    let p = exe.to_str().unwrap_or_default();
+    let plain = p.starts_with('/')
+        && p.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._+-@".contains(c));
+    if !plain {
+        return Err(std::io::Error::other(format!(
+            "aulë's path {} has characters a service definition would need quoted; \
+             install aulë somewhere plainer, such as /usr/local/bin",
+            exe.display()
+        )));
+    }
+    Ok(template.replace(TEMPLATE_BINARY, p))
+}
+
+/// Why someone other than root could change what the service runs as
+/// root: the binary, or a folder above it, owned by another user or
+/// writable by group or others. `None` when only root can. Both the path
+/// and the file it links to are checked.
+#[must_use]
+pub fn not_root_only(exe: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut paths = vec![exe.to_path_buf()];
+    if let Ok(real) = std::fs::canonicalize(exe) {
+        paths.push(real);
+    }
+    for path in &paths {
+        for p in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            let Ok(m) = std::fs::symlink_metadata(p) else {
+                continue;
+            };
+            if m.uid() != 0 {
+                let owner = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(m.uid()))
+                    .ok()
+                    .flatten()
+                    .map_or_else(|| format!("uid {}", m.uid()), |u| u.name);
+                return Some(format!("{} belongs to {owner}", p.display()));
+            }
+            if m.mode() & 0o022 != 0 && !m.file_type().is_symlink() {
+                return Some(format!(
+                    "{} can be written by others than root",
+                    p.display()
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Writes the service definition for `exe` and creates group `aule`, as
+/// `packaging/install.sh` does. Doesn't start the service.
+pub fn install(exe: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let template = LAUNCHD_PLIST;
+    #[cfg(not(target_os = "macos"))]
+    let template = SYSTEMD_UNIT;
+    let text = render(template, exe)?;
+    create_control_group()?;
+    write_root_file(Path::new(DEFINITION), &text)?;
+    #[cfg(not(target_os = "macos"))]
+    run("systemctl", &["daemon-reload"])?;
+    Ok(())
+}
+
+/// Group `aule`: its members can run `aule status` and `aule drain`.
+fn create_control_group() -> std::io::Result<()> {
+    if matches!(nix::unistd::Group::from_name("aule"), Ok(Some(_))) {
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // An unused id, as for job users: dseditgroup's own pick is the
+        // next gid after the groups, which is often the first user's uid.
+        let id = free_id(600).ok_or_else(|| std::io::Error::other("no free gid from 600 up"))?;
+        run(
+            "dseditgroup",
+            &[
+                "-o",
+                "create",
+                "-r",
+                "aulë control",
+                "-i",
+                &id.to_string(),
+                "aule",
+            ],
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    run("groupadd", &["--system", "aule"])
+}
+
+/// Writes `text` to `path` as root's, mode 644, replacing it in one step.
+fn write_root_file(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let tmp = path.with_extension("aule-tmp");
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o644)
+            .open(&tmp)?;
+        std::io::Write::write_all(&mut f, text.as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
+    // root:wheel on macOS, root:root on Linux: gid 0 either way.
+    nix::unistd::chown(
+        &tmp,
+        Some(nix::unistd::Uid::from_raw(0)),
+        Some(nix::unistd::Gid::from_raw(0)),
+    )
+    .map_err(std::io::Error::from)?;
+    std::fs::rename(&tmp, path)
+}
+
 fn succeeds(cmd: &str, args: &[&str]) -> bool {
     Command::new(cmd)
         .args(args)
@@ -192,5 +344,75 @@ fn run(cmd: &str, args: &[&str]) -> std::io::Result<()> {
             "{cmd} {} failed ({st})",
             args.join(" ")
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_homebrew_cellar_path_becomes_its_opt_link() {
+        for (exe, want) in [
+            (
+                "/opt/homebrew/Cellar/aule/0.1.0/bin/aule",
+                "/opt/homebrew/opt/aule/bin/aule",
+            ),
+            (
+                "/home/linuxbrew/.linuxbrew/Cellar/aule/0.1.0_1/bin/aule",
+                "/home/linuxbrew/.linuxbrew/opt/aule/bin/aule",
+            ),
+            ("/usr/local/bin/aule", "/usr/local/bin/aule"),
+            ("/usr/bin/aule", "/usr/bin/aule"),
+        ] {
+            assert_eq!(stable_path(Path::new(exe)), Path::new(want), "{exe}");
+        }
+    }
+
+    #[test]
+    fn the_definitions_run_the_binary_they_are_rendered_for() {
+        let exe = Path::new("/opt/homebrew/opt/aule/bin/aule");
+        let unit = render(SYSTEMD_UNIT, exe).unwrap();
+        assert!(
+            unit.contains(
+                "\nExecStart=/opt/homebrew/opt/aule/bin/aule run --config /etc/aule/aule.toml\n"
+            ),
+            "{unit}"
+        );
+        let plist = render(LAUNCHD_PLIST, exe).unwrap();
+        assert!(
+            plist.contains("<string>/opt/homebrew/opt/aule/bin/aule</string>"),
+            "{plist}"
+        );
+        for t in [&unit, &plist] {
+            assert!(!t.contains(TEMPLATE_BINARY), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_path_that_would_need_quoting_is_refused() {
+        for exe in [
+            "/Users/a b/bin/aule",
+            "/x/a&b/aule",
+            "/x/<a>/aule",
+            "relative/aule",
+            "/x/a\"b/aule",
+        ] {
+            assert!(render(SYSTEMD_UNIT, Path::new(exe)).is_err(), "{exe}");
+        }
+    }
+
+    #[test]
+    fn a_binary_someone_else_can_change_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("aule");
+        std::fs::write(&exe, "").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Not run as root, the temp folder is the tester's.
+        if !nix::unistd::geteuid().is_root() {
+            assert!(not_root_only(&exe).is_some());
+        }
+        assert_eq!(not_root_only(Path::new("/")), None);
     }
 }

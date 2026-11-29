@@ -85,6 +85,11 @@ pub trait Host {
     fn docker_available(&self) -> bool;
     fn cpus(&self) -> u32;
     fn service(&self) -> Service;
+    /// Where the service would run aulë from, and why someone other than
+    /// root could change that binary, if they could.
+    fn service_binary(&self) -> std::io::Result<(PathBuf, Option<String>)>;
+    /// Writes the service definition for the binary at `exe`.
+    fn install_service(&self, exe: &Path) -> std::io::Result<()>;
     /// Enables and starts aulë, or restarts it if it's running.
     fn start_service(&self, restart: bool) -> std::io::Result<()>;
 }
@@ -125,6 +130,14 @@ impl Host for System {
     }
     fn service(&self) -> Service {
         crate::service::state()
+    }
+    fn service_binary(&self) -> std::io::Result<(PathBuf, Option<String>)> {
+        let exe = crate::service::service_binary()?;
+        let why = crate::service::not_root_only(&exe);
+        Ok((exe, why))
+    }
+    fn install_service(&self, exe: &Path) -> std::io::Result<()> {
+        crate::service::install(exe)
     }
     fn start_service(&self, restart: bool) -> std::io::Result<()> {
         crate::service::start(restart)
@@ -330,6 +343,38 @@ fn apply(
     Ok(token_file)
 }
 
+/// Offers to write the service definition (for this binary) and start aulë.
+fn install_and_start(prompt: &mut dyn Prompt, host: &dyn Host) -> Result<(), Error> {
+    let (exe, why) = host.service_binary()?;
+    prompt.say(&format!(
+        "\naulë isn't installed as a system service yet. It would run {} as root, from {}.",
+        exe.display(),
+        crate::service::DEFINITION
+    ));
+    if let Some(why) = &why {
+        prompt.say(&format!(
+            "⚠ {why}, so they could change what runs as root. To avoid that, copy aulë to \
+             /usr/local/bin (sudo install -m 755 {} /usr/local/bin/aule) and run \
+             /usr/local/bin/aule init.",
+            exe.display()
+        ));
+    }
+    if prompt.confirm(
+        "Install the service and start aulë now (and at every boot)?",
+        why.is_none(),
+    )? {
+        host.install_service(&exe)?;
+        host.start_service(false)?;
+        prompt.say("✓ installed the service and started aulë");
+    } else {
+        prompt.say(&format!(
+            "Not installed. Later: run aule init again, or sudo bash packaging/install.sh and {}",
+            crate::service::ENABLE_COMMAND
+        ));
+    }
+    Ok(())
+}
+
 /// Runs `aule doctor` on the new pool and offers to start aulë.
 async fn finish(
     prompt: &mut dyn Prompt,
@@ -352,10 +397,7 @@ async fn finish(
         ));
     } else {
         match service {
-            Service::NotInstalled => prompt.say(&format!(
-                "\nThe aule service isn't installed: run packaging/install.sh, then {}",
-                crate::service::ENABLE_COMMAND
-            )),
+            Service::NotInstalled => install_and_start(prompt, host)?,
             Service::Inactive => {
                 if prompt.confirm("Start aulë now (and at every boot)?", true)? {
                     host.start_service(false)?;
@@ -868,6 +910,11 @@ fn insert_pool(doc: &mut toml_edit::DocumentMut, a: &PoolAnswers, token_file: &P
 
 fn write_token(secrets: &Path, file: &Path, token: &str) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    // The config folder first, with the usual mode, so only secrets/ is
+    // root-only (a recursive create would make both 700).
+    if let Some(parent) = secrets.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)

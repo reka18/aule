@@ -76,6 +76,9 @@ struct FakeHost {
     service: Service,
     created: RefCell<Vec<String>>,
     started: RefCell<Vec<bool>>,
+    /// Why the binary isn't root-only, if it isn't.
+    binary_warning: Option<String>,
+    installed: RefCell<Vec<PathBuf>>,
 }
 
 impl FakeHost {
@@ -86,6 +89,8 @@ impl FakeHost {
             service: Service::Inactive,
             created: RefCell::default(),
             started: RefCell::default(),
+            binary_warning: None,
+            installed: RefCell::default(),
         }
     }
 }
@@ -162,6 +167,16 @@ impl Host for FakeHost {
     }
     fn service(&self) -> Service {
         self.service
+    }
+    fn service_binary(&self) -> std::io::Result<(PathBuf, Option<String>)> {
+        Ok((
+            PathBuf::from("/opt/homebrew/opt/aule/bin/aule"),
+            self.binary_warning.clone(),
+        ))
+    }
+    fn install_service(&self, exe: &Path) -> std::io::Result<()> {
+        self.installed.borrow_mut().push(exe.to_path_buf());
+        Ok(())
     }
     fn start_service(&self, restart: bool) -> std::io::Result<()> {
         self.started.borrow_mut().push(restart);
@@ -614,4 +629,81 @@ async fn a_pool_without_a_label_of_its_own_needs_a_yes() {
         Config::load(&cfg).unwrap().pools["auditramp"].labels,
         Vec::<String>::new()
     );
+}
+
+#[tokio::test]
+async fn without_a_service_it_installs_one_for_this_binary_then_starts_it() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("aule.toml");
+    let host = FakeHost {
+        service: Service::NotInstalled,
+        ..FakeHost::new()
+    };
+    let mut s = Script::new(&happy("<default>"));
+    init::run(&mut s, &host, &cfg, Some(&gh.uri()))
+        .await
+        .unwrap();
+    let log = s.text();
+    assert_eq!(
+        *host.installed.borrow(),
+        [PathBuf::from("/opt/homebrew/opt/aule/bin/aule")],
+        "{log}"
+    );
+    assert_eq!(*host.started.borrow(), [false], "{log}");
+    assert!(log.contains("✓ installed the service"), "{log}");
+}
+
+#[tokio::test]
+async fn a_binary_others_can_change_is_not_installed_without_a_yes() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("aule.toml");
+    let host = FakeHost {
+        service: Service::NotInstalled,
+        binary_warning: Some("/opt/homebrew/bin belongs to someone".into()),
+        ..FakeHost::new()
+    };
+    let mut s = Script::new(&happy("<default>"));
+    init::run(&mut s, &host, &cfg, Some(&gh.uri()))
+        .await
+        .unwrap();
+    let log = s.text();
+    assert!(
+        log.contains("⚠ /opt/homebrew/bin belongs to someone"),
+        "{log}"
+    );
+    assert!(host.installed.borrow().is_empty(), "{log}");
+    assert!(host.started.borrow().is_empty(), "{log}");
+    assert!(log.contains("Not installed."), "{log}");
+
+    // The same with a yes: installed anyway.
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Script::new(&happy("y"));
+    init::run(
+        &mut s,
+        &host,
+        &dir.path().join("aule.toml"),
+        Some(&gh.uri()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(host.installed.borrow().len(), 1, "{}", s.text());
+}
+
+#[tokio::test]
+async fn a_new_config_folder_is_not_made_root_only_like_its_secrets() {
+    use std::os::unix::fs::PermissionsExt;
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let etc = dir.path().join("etc-aule");
+    let host = FakeHost::new();
+    let mut s = Script::new(&happy("y"));
+    init::run(&mut s, &host, &etc.join("aule.toml"), Some(&gh.uri()))
+        .await
+        .unwrap();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&etc.join("secrets")), 0o700);
+    // As the umask leaves it (755 under the usual 022), not 700.
+    assert_ne!(mode(&etc), 0o700);
 }
