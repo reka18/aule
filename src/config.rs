@@ -422,8 +422,12 @@ pub trait UserDb {
     fn lookup(&self, name: &str) -> Option<JobUser>;
     /// The user aulë itself runs as, for pools without `user`.
     fn current(&self) -> Option<JobUser>;
+    /// A group's gid and named members.
+    fn group(&self, name: &str) -> Option<(u32, Vec<String>)>;
     /// A group's gid, for a pool's `group`.
-    fn group_gid(&self, name: &str) -> Option<u32>;
+    fn group_gid(&self, name: &str) -> Option<u32> {
+        self.group(name).map(|(gid, _)| gid)
+    }
 }
 
 /// The system's user database.
@@ -439,11 +443,11 @@ impl UserDb for SystemUsers {
             home: u.dir,
         })
     }
-    fn group_gid(&self, name: &str) -> Option<u32> {
+    fn group(&self, name: &str) -> Option<(u32, Vec<String>)> {
         nix::unistd::Group::from_name(name)
             .ok()
             .flatten()
-            .map(|g| g.gid.as_raw())
+            .map(|g| (g.gid.as_raw(), g.mem))
     }
     fn current(&self) -> Option<JobUser> {
         let u = nix::unistd::User::from_uid(nix::unistd::Uid::current())
@@ -677,8 +681,8 @@ user   = "aule-web"
         fn current(&self) -> Option<JobUser> {
             self.lookup("aule-web")
         }
-        fn group_gid(&self, name: &str) -> Option<u32> {
-            (name == "docker").then_some(984)
+        fn group(&self, name: &str) -> Option<(u32, Vec<String>)> {
+            (name == "docker").then(|| (984, Vec::new()))
         }
     }
 

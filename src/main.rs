@@ -178,7 +178,7 @@ fn print_status(r: &StatusReport) {
 }
 
 async fn doctor_cmd(config: &Path, pool: Option<&str>) -> ExitCode {
-    let checks = doctor::run(config, pool).await;
+    let checks = doctor::run(config, pool, &doctor::SystemEnv).await;
     for c in &checks {
         println!("{c}");
     }
