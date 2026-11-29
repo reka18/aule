@@ -1292,6 +1292,7 @@ mod update_apt {
 echo "cargo $*" >> "$STUB_LOG"
 [ "$1" = deb ] || exit 1
 [ "$2" = --version ] && { echo "cargo-deb 9.9.9"; exit 0; }
+echo "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-unset}" >> "$STUB_LOG"
 shift
 manifest="" target="" out=""
 while [ $# -gt 0 ]; do
@@ -1482,6 +1483,22 @@ done
         assert!(!ok);
         assert!(out.contains("still a draft"), "{out}");
         assert!(published(&w).is_empty());
+    }
+
+    #[test]
+    fn dates_the_package_files_from_the_tag_so_a_rerun_matches() {
+        let Some(w) = world(true) else { return };
+        let ct = Command::new("/usr/bin/git")
+            .current_dir(w.repo())
+            .args(["log", "-1", "--format=%ct", TAG])
+            .output()
+            .unwrap();
+        let ct = String::from_utf8(ct.stdout).unwrap();
+        let (ok, out) = run(&w, &[("SOURCE_DATE_EPOCH", "1")]);
+        assert!(ok, "{out}");
+        // Both packages, and the tag's time wins over the caller's.
+        let want = format!("SOURCE_DATE_EPOCH={}", ct.trim());
+        assert_eq!(w.log().matches(&want).count(), 2, "{}", w.log());
     }
 
     #[test]

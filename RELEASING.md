@@ -130,10 +130,12 @@ its password, as for the tailbus key.
    4. asks before publishing (`AULE_YES=1` skips the question);
    5. renders the formula from the published `SHA256SUMS` and pushes it to
       `reka18/homebrew-tap` as a signed commit;
-   6. clones `reka18/apt` and runs `scripts/update-apt.sh` (below), which
-      builds the `.deb` packages and has the apt repository's
-      `scripts/publish.sh` sign its index (gpg asks for the apt key's
-      passphrase), then pushes that as a signed commit.
+   6. runs `scripts/update-apt.sh` (below) with the clone of `reka18/apt`
+      made in step 1, which builds the `.deb` packages, and the apt
+      repository's `scripts/publish.sh` uploads them and the signed index
+      to that repository's `stable` release. Step 1 already ran
+      `publish.sh --check`, which signs a test message, so a wrong apt
+      passphrase stops the release before it's public.
 6. **Check the install:**
 
    ```sh
@@ -180,9 +182,11 @@ release's `SHA256SUMS`, its signature and the two Linux tarballs, and
 refuses unless the signature verifies with a key in
 `packaging/release_key.pub` and names this version, and each tarball matches
 `SHA256SUMS`. cargo-deb then packages each binary with the tag's own
-`Cargo.toml` (`[package.metadata.deb]`) and files, the script checks that
-each package holds exactly the released binary, and the apt repository's
-`scripts/publish.sh` adds them and signs the index. The apt repository's
+`Cargo.toml` (`[package.metadata.deb]`) and files, with `SOURCE_DATE_EPOCH`
+set to the tag's commit time so a re-run on another day builds the same
+bytes. The script checks that each package holds exactly the released
+binary, and the apt repository's `scripts/publish.sh` uploads them and
+signs the index. The apt repository's
 README says how the index is built and signed.
 
 `tests/release_scripts.rs` runs these scripts against stand-in `gh`,
