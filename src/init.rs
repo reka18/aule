@@ -169,6 +169,8 @@ pub struct PoolAnswers {
     pub scope: Scope,
     pub runner_group: String,
     pub labels: Vec<String>,
+    /// Whether runners also get `self-hosted`, the OS and the arch.
+    pub generic_labels: bool,
     pub slots: u32,
     pub user: String,
     pub create_user: bool,
@@ -260,6 +262,7 @@ async fn ask_all(
     let runner_group = ask_runner_group(prompt, &client, &scope).await?;
     let name = ask_pool_name(prompt, &scope, existing)?;
     let labels = ask_labels(prompt, &name)?;
+    let generic_labels = labels.is_empty() || ask_generic_labels(prompt, &labels)?;
     let slots = ask_slots(prompt, host, existing)?;
     let (user, create_user) = ask_user(prompt, host, &name)?;
     let docker = host.docker_available()
@@ -278,6 +281,7 @@ async fn ask_all(
         scope,
         runner_group,
         labels,
+        generic_labels,
         slots,
         user,
         create_user,
@@ -415,11 +419,17 @@ async fn finish(
             }
         }
     }
-    let mut runs_on = vec!["self-hosted".to_owned()];
-    runs_on.extend(a.labels.iter().cloned());
+    let runs_on = if a.generic_labels {
+        let mut l = vec!["self-hosted".to_owned()];
+        l.extend(a.labels.iter().cloned());
+        format!("[{}]", l.join(", "))
+    } else if a.labels.len() == 1 {
+        a.labels[0].clone()
+    } else {
+        format!("[{}]", a.labels.join(", "))
+    };
     prompt.say(&format!(
-        "\nDone. Check on it with: aule status\nIn workflows, target it with: runs-on: [{}]",
-        runs_on.join(", ")
+        "\nDone. Check on it with: aule status\nIn workflows, target it with: runs-on: {runs_on}"
     ));
     Ok(Done {
         pool: a.name.clone(),
@@ -758,7 +768,7 @@ pub fn parse_labels(s: &str) -> Result<Vec<String>, String> {
 fn ask_labels(prompt: &mut dyn Prompt, pool: &str) -> Result<Vec<String>, Error> {
     let base = config::default_labels(std::env::consts::OS, std::env::consts::ARCH).join(", ");
     prompt.say(&format!(
-        "Runners always get the labels {base}. Workflows pick runners by label, so give this pool one of its own."
+        "Workflows pick runners by label. Runners get {base} too (unless you choose otherwise next), so give this pool one of its own."
     ));
     loop {
         let raw = prompt.input("Labels, comma-separated", pool)?;
@@ -776,6 +786,24 @@ fn ask_labels(prompt: &mut dyn Prompt, pool: &str) -> Result<Vec<String>, Error>
             Err(e) => prompt.say(&format!("  {e}")),
         }
     }
+}
+
+/// Whether runners also get `self-hosted`, the OS and the arch. Without
+/// them, only jobs naming one of `labels` land on this pool.
+fn ask_generic_labels(prompt: &mut dyn Prompt, labels: &[String]) -> Result<bool, Error> {
+    let base = config::default_labels(std::env::consts::OS, std::env::consts::ARCH).join(", ");
+    prompt.say(&format!(
+        "GitHub gives a job to any runner that has all the labels it asks for. With {base} on \
+         its runners, this pool also takes jobs that ask only for those, such as runs-on: \
+         [{base}]. Without them it takes only jobs that name its labels, and workflows then \
+         target it with runs-on: {}, not [self-hosted, …].",
+        labels[0]
+    ));
+    let only_own = prompt.confirm(
+        &format!("Take only jobs that name this pool's labels (no {base} labels)?"),
+        false,
+    )?;
+    Ok(!only_own)
 }
 
 /// Half the CPU threads not already given to slots, between 1 and 8.
@@ -866,6 +894,9 @@ fn insert_pool(doc: &mut toml_edit::DocumentMut, a: &PoolAnswers, token_file: &P
             "labels",
             value(a.labels.iter().map(String::as_str).collect::<Array>()),
         );
+    }
+    if !a.generic_labels {
+        t.insert("generic_labels", value(false));
     }
     if a.runner_group != "Default" {
         t.insert("runner_group", value(a.runner_group.as_str()));
@@ -1044,6 +1075,7 @@ mod tests {
             scope: Scope::Org("auditRAMP".into()),
             runner_group: "Default".into(),
             labels: vec![],
+            generic_labels: true,
             slots: 6,
             user: "aule-audit".into(),
             create_user: true,
