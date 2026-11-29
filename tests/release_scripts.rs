@@ -1,7 +1,7 @@
 #![cfg(unix)]
 //! The release signing scripts, run against stand-ins: `scripts/sign-release.sh`
-//! (minisign, on Skeptic-Mac), `scripts/sign-macos.sh` (Developer ID and
-//! notarization, on skeptic-macmini) and the preflight of
+//! (minisign), `scripts/sign-macos.sh` (Developer ID and
+//! notarization) and the preflight of
 //! `scripts/release.sh --draft-upload`.
 //!
 //! Each test copies the script into a temp "checkout" and runs it with a
@@ -797,7 +797,7 @@ fn sign_macos_never_runs_minisign_and_hands_over_to_sign_release() {
         "sign-macos.sh must not publish"
     );
     assert!(
-        out.contains("run `scripts/sign-release.sh v2.0.0` on the minisign Mac"),
+        out.contains("next: `scripts/sign-release.sh v2.0.0`"),
         "{out}"
     );
 }

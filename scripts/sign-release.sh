@@ -1,10 +1,10 @@
 #!/bin/sh
 # Sign an aule draft release's SHA256SUMS with minisign and upload
-# SHA256SUMS.minisig. Run this on Skeptic-Mac, the Mac that holds the
-# minisign secret key (the key never leaves it), after scripts/sign-macos.sh
-# has run on skeptic-macmini: that signs and notarizes the macOS binaries,
-# rewrites SHA256SUMS and uploads both, so the SHA256SUMS signed here is the
-# final one.
+# SHA256SUMS.minisig. Run this on skeptic-mac, the Mac that holds the
+# minisign secret key (the key never leaves it), after scripts/sign-macos.sh:
+# that signs and notarizes the macOS binaries, rewrites SHA256SUMS and
+# uploads both, so the SHA256SUMS signed here is the final one.
+# scripts/ship-release.sh runs both in order.
 #
 #   AULE_BUILT_SUMS_SHA256=<hash release.sh printed> \
 #   AULE_TEAM_ID=<Apple Team ID> scripts/sign-release.sh v0.2.0

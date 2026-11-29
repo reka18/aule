@@ -29,10 +29,9 @@
 #                   with the tarballs, SHA256SUMS and BUILT-SHA256SUMS. Needs a clean tree at
 #                   the pushed tag vVERSION, and a release key in
 #                   packaging/release_key.pub. The draft stays
-#                   a draft: scripts/sign-macos.sh signs its macOS binaries
-#                   on skeptic-macmini, scripts/sign-release.sh adds
-#                   SHA256SUMS.minisig on Skeptic-Mac, and only then is it
-#                   published.
+#                   a draft until scripts/ship-release.sh, on skeptic-mac,
+#                   signs and notarizes its macOS binaries, adds
+#                   SHA256SUMS.minisig and publishes it.
 #   --targets "..." build only these targets (smoke tests and packaging too);
 #                   only allowed with --dry-run.
 #
@@ -311,7 +310,7 @@ say "create the draft release ${tag}"
 gh release create "$tag" "$@" --repo "$repo" --draft --verify-tag \
     --title "aule ${tag}" --generate-notes
 say "done: the draft ${tag} is NOT signed yet, and stays a draft. Next:"
-printf '  1. on skeptic-macmini: AULE_BUILT_SUMS_SHA256=%s scripts/sign-macos.sh %s   (Developer ID, notarization, final SHA256SUMS)\n' "$built_sha" "$tag" >&2
-printf '  2. on Skeptic-Mac:     AULE_BUILT_SUMS_SHA256=%s AULE_TEAM_ID=<team> scripts/sign-release.sh %s (minisign: uploads SHA256SUMS.minisig)\n' "$built_sha" "$tag" >&2
-printf '  3. check and publish (RELEASING.md, "Checklist")\n' >&2
+printf '  on skeptic-mac: scripts/ship-release.sh %s   (Developer ID, notarization, minisign, publish, tap, apt)\n' "$tag" >&2
+printf '  built on another Mac? prefix it with AULE_BUILT_SUMS_SHA256=%s\n' "$built_sha" >&2
+printf '  RELEASING.md, "Checklist", has the rest\n' >&2
 built_note
