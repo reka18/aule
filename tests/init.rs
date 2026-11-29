@@ -252,7 +252,7 @@ async fn github() -> MockServer {
     s
 }
 
-/// Org auditRAMP, token GOOD, default name, no labels, 4 slots, user nobody,
+/// Org auditRAMP, token GOOD, default name, default label, 4 slots, user nobody,
 /// docker yes, toolcache yes, cargo no, apply yes, then `last` for the
 /// start/restart question.
 fn happy(last: &str) -> Vec<&str> {
@@ -261,7 +261,7 @@ fn happy(last: &str) -> Vec<&str> {
         "auditRAMP",
         GOOD,
         "<default>",
-        "",
+        "<default>",
         "4",
         "nobody",
         "y",
@@ -306,7 +306,7 @@ async fn a_fresh_setup_writes_the_config_and_token_and_starts_aule() {
         "{log}"
     );
     assert!(log.contains("12 CPU threads"), "{log}");
-    assert!(log.contains("runs-on: [self-hosted]"), "{log}");
+    assert!(log.contains("runs-on: [self-hosted, auditramp]"), "{log}");
 
     let token = dir.path().join("secrets/auditramp.token");
     assert_eq!(
@@ -451,7 +451,7 @@ async fn a_missing_user_is_created_and_a_privileged_one_refused() {
         "auditRAMP",
         GOOD,
         "<default>",
-        "",
+        "<default>",
         "2",
         "admin-person",
         "aule-new",
@@ -587,5 +587,31 @@ async fn a_token_from_a_file_that_github_rejects_stops_the_wizard() {
         std::fs::read_dir(dir.path()).unwrap().count(),
         0,
         "something was written"
+    );
+}
+
+#[tokio::test]
+async fn a_pool_without_a_label_of_its_own_needs_a_yes() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("aule.toml");
+    let mut answers = happy("y");
+    // No label, refuse the warning, no label again, accept.
+    answers.splice(4..5, ["", "n", "", "y"]);
+    let mut s = Script::new(&answers);
+    init::run(&mut s, &FakeHost::new(), &cfg, Some(&gh.uri()))
+        .await
+        .unwrap();
+    let log = s.text();
+    assert_eq!(
+        log.matches("including jobs meant for other runners")
+            .count(),
+        2,
+        "{log}"
+    );
+    assert!(log.contains("runs-on: [self-hosted]"), "{log}");
+    assert_eq!(
+        Config::load(&cfg).unwrap().pools["auditramp"].labels,
+        Vec::<String>::new()
     );
 }

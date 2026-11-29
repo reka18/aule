@@ -246,7 +246,7 @@ async fn ask_all(
     };
     let runner_group = ask_runner_group(prompt, &client, &scope).await?;
     let name = ask_pool_name(prompt, &scope, existing)?;
-    let labels = ask_labels(prompt)?;
+    let labels = ask_labels(prompt, &name)?;
     let slots = ask_slots(prompt, host, existing)?;
     let (user, create_user) = ask_user(prompt, host, &name)?;
     let docker = host.docker_available()
@@ -710,11 +710,26 @@ pub fn parse_labels(s: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-fn ask_labels(prompt: &mut dyn Prompt) -> Result<Vec<String>, Error> {
-    prompt.say("Runners always get the labels self-hosted, the OS and the architecture.");
+/// Suggests the pool's name as its label. Without a label of its own, a
+/// pool takes every job that asks only for `self-hosted` and the OS, jobs
+/// meant for other runners included, so that needs an explicit yes.
+fn ask_labels(prompt: &mut dyn Prompt, pool: &str) -> Result<Vec<String>, Error> {
+    let base = config::default_labels(std::env::consts::OS, std::env::consts::ARCH).join(", ");
+    prompt.say(&format!(
+        "Runners always get the labels {base}. Workflows pick runners by label, so give this pool one of its own."
+    ));
     loop {
-        let raw = prompt.input("Extra labels, comma-separated (Enter for none)", "")?;
+        let raw = prompt.input("Labels, comma-separated", pool)?;
         match parse_labels(&raw) {
+            Ok(l) if l.is_empty() => {
+                prompt.say(&format!(
+                    "  With no label of its own, this pool takes any job with runs-on: [{base}], \
+                     including jobs meant for other runners."
+                ));
+                if prompt.confirm("Use no label of its own anyway?", false)? {
+                    return Ok(l);
+                }
+            }
             Ok(l) => return Ok(l),
             Err(e) => prompt.say(&format!("  {e}")),
         }
