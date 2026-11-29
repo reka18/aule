@@ -12,7 +12,7 @@
 #
 #   AULE_BUILT_SUMS_SHA256=<hash release.sh printed> \
 #   AULE_SIGN_IDENTITY="Developer ID Application: Name (TEAMID)" \
-#   AULE_NOTARY_PROFILE=tailbus-notary \
+#   AULE_NOTARY_PROFILE=codesmith-notary \
 #   scripts/sign-macos.sh v0.1.0
 #
 # The draft is not trusted: release.sh uploads BUILT-SHA256SUMS, the

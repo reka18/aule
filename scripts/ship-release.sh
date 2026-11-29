@@ -33,7 +33,7 @@
 #   AULE_BUILT_SUMS_SHA256  hash of BUILT-SHA256SUMS (see above)
 #   AULE_SIGN_IDENTITY      codesign identity (default: the only
 #                                "Developer ID Application" in the keychain)
-#   AULE_NOTARY_PROFILE     notarytool profile (default tailbus-notary)
+#   AULE_NOTARY_PROFILE     notarytool profile (default codesmith-notary)
 #   AULE_REPO               GitHub repo (default reka18/aule)
 #   AULE_TAP                Homebrew tap repo (default reka18/homebrew-tap)
 #   AULE_APT                apt repository repo (default reka18/apt)
@@ -58,7 +58,7 @@ cd "$root"
 repo=${AULE_REPO:-reka18/aule}
 tap=${AULE_TAP:-reka18/homebrew-tap}
 aptrepo=${AULE_APT:-reka18/apt}
-profile=${AULE_NOTARY_PROFILE:-tailbus-notary}
+profile=${AULE_NOTARY_PROFILE:-codesmith-notary}
 dist="$root/dist/$version"
 
 # ------------------------------------------------------------- pre-flight

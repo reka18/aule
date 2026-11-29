@@ -69,18 +69,27 @@ gh auth login                      # with write access to reka18/aule
 Docker Desktop is optional. With it, each Linux binary is also run in Alpine
 and Debian containers of its own architecture.
 
-The signing Mac needs the `Developer ID Application` identity in its login
-keychain (`security find-identity -v -p codesigning`), a notarytool profile
-(`AULE_NOTARY_PROFILE`, default `tailbus-notary`), and the minisign key.
-aulë shares both with tailbus: the profile is tailbus's, and releases are
-signed with the tailbus release key, `~/.minisign/tailbus.key`
-(`AULE_MINISIGN_KEY` for another path). Its public key is the one in
-`packaging/release_key.pub`. The trusted comment still names aulë
-(`aule <version> SHA256SUMS`), so a tailbus signature can't pass for an
-aulë one. The tailbus repository's RELEASING.md says how both were made and
-where the key's offline copy is kept.
+Releases are cut on skeptic-mac. It holds the `Developer ID Application`
+identity in its login keychain (`security find-identity -v -p codesigning`),
+the notarytool profile (`AULE_NOTARY_PROFILE`, default `codesmith-notary`,
+the one tailbus and tailhop use too), gpg for the signed tag and tap commit,
+the reka18/apt signing key, and aulë's own minisign key,
+`~/.minisign/aule.key` (`AULE_MINISIGN_KEY` for another path). Keys stay on
+that Mac; none is copied to another machine.
 
-To give aulë a key of its own later, follow "Rotating the key" below.
+The minisign key was made once, like this:
+
+```sh
+mkdir -p ~/.minisign && chmod 700 ~/.minisign
+minisign -G -p ~/.minisign/aule.pub -s ~/.minisign/aule.key
+chmod 600 ~/.minisign/aule.key
+```
+
+`minisign -G` asks for a password for the secret key; it's in the password
+manager. Don't pass `-W`, which leaves the key unencrypted. The second line
+of `~/.minisign/aule.pub` is in `packaging/release_key.pub`. Keep an
+encrypted offline copy of `~/.minisign/aule.key` and, separately, its
+password, as for the tailbus key.
 
 ## Checklist
 
@@ -162,7 +171,7 @@ manifest, and the macOS binaries' Developer ID and Team ID. It then signs
 timestamp:<UTC time>`, verifies the signature against
 `packaging/release_key.pub`, and uploads `SHA256SUMS.minisig`.
 `scripts/sign-release.sh --check` only checks minisign and the keys. The key
-defaults to `~/.minisign/tailbus.key` (`AULE_MINISIGN_KEY` for another
+defaults to `~/.minisign/aule.key` (`AULE_MINISIGN_KEY` for another
 path), and the script refuses a key inside the repository.
 
 `scripts/update-homebrew.sh VERSION [SHA256SUMS] [OUTPUT]` renders
