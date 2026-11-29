@@ -26,7 +26,17 @@ case "$(uname -s)" in
     systemctl daemon-reload
     ;;
   Darwin)
-    dseditgroup -o read aule >/dev/null 2>&1 || dseditgroup -o create -r "aulë control" aule
+    if ! dseditgroup -o read aule >/dev/null 2>&1; then
+      # An id that is neither a uid nor a gid, from 600 up (as aule init
+      # picks for job users); dseditgroup's own pick is often the first
+      # user's uid.
+      id=600
+      while dscl . -search /Users UniqueID "$id" | grep -q . ||
+            dscl . -search /Groups PrimaryGroupID "$id" | grep -q .; do
+        id=$((id + 1))
+      done
+      dseditgroup -o create -r "aulë control" -i "$id" aule
+    fi
     install -m 644 -o root -g wheel packaging/launchd/io.github.reka18.aule.plist \
       /Library/LaunchDaemons/io.github.reka18.aule.plist
     ;;
