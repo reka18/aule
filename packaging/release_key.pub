@@ -7,8 +7,8 @@
 # starting with RW). Lines starting with # and blank lines are ignored. List
 # two keys while rotating from one to the next.
 #
-# The aulë release key: ~/.minisign/aule.pub on the Mac that holds its
-# secret key (~/.minisign/aule.key) and signs every release's SHA256SUMS
-# with scripts/sign-release.sh. Not made yet: RELEASING.md, "One-time
-# setup", says how.
-PLACEHOLDER
+# The tailbus release key, which signs aulë releases too: ~/.minisign/tailbus.pub
+# on the Mac that holds its secret key (~/.minisign/tailbus.key) and signs
+# every release's SHA256SUMS with scripts/sign-release.sh. The trusted comment
+# names aulë, so a tailbus signature doesn't pass as an aulë one.
+RWQu2Y0AD+uobacnNzYtUwYGWlZaiUFv82cFTV2OD6e4B4ICnLqYGvaF

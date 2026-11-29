@@ -71,23 +71,16 @@ and Debian containers of its own architecture.
 
 The signing Mac needs the `Developer ID Application` identity in its login
 keychain (`security find-identity -v -p codesigning`), a notarytool profile
-(`AULE_NOTARY_PROFILE`, default `aule-notary`), and the minisign key:
+(`AULE_NOTARY_PROFILE`, default `tailbus-notary`), and the minisign key.
+aulë shares both with tailbus: the profile is tailbus's, and releases are
+signed with the tailbus release key, `~/.minisign/tailbus.key`
+(`AULE_MINISIGN_KEY` for another path). Its public key is the one in
+`packaging/release_key.pub`. The trusted comment still names aulë
+(`aule <version> SHA256SUMS`), so a tailbus signature can't pass for an
+aulë one. The tailbus repository's RELEASING.md says how both were made and
+where the key's offline copy is kept.
 
-```sh
-xcrun notarytool store-credentials aule-notary \
-  --apple-id you@example.com --team-id TEAMID
-mkdir -p ~/.minisign && chmod 700 ~/.minisign
-minisign -G -p ~/.minisign/aule.pub -s ~/.minisign/aule.key
-chmod 600 ~/.minisign/aule.key
-```
-
-`minisign -G` asks for a password for the secret key. Use a strong one and
-keep it in a password manager. Don't pass `-W`, which leaves the key
-unencrypted. Then put the second line of `~/.minisign/aule.pub` in
-`packaging/release_key.pub` in place of `PLACEHOLDER`, and commit it.
-
-Keep an encrypted offline copy of `~/.minisign/aule.key` and, separately,
-its password, as for the tailbus key.
+To give aulë a key of its own later, follow "Rotating the key" below.
 
 ## Checklist
 
@@ -169,7 +162,7 @@ manifest, and the macOS binaries' Developer ID and Team ID. It then signs
 timestamp:<UTC time>`, verifies the signature against
 `packaging/release_key.pub`, and uploads `SHA256SUMS.minisig`.
 `scripts/sign-release.sh --check` only checks minisign and the keys. The key
-defaults to `~/.minisign/aule.key` (`AULE_MINISIGN_KEY` for another
+defaults to `~/.minisign/tailbus.key` (`AULE_MINISIGN_KEY` for another
 path), and the script refuses a key inside the repository.
 
 `scripts/update-homebrew.sh VERSION [SHA256SUMS] [OUTPUT]` renders
@@ -205,7 +198,7 @@ minisign -V -P "$key" -m SHA256SUMS
 shasum -a 256 -c SHA256SUMS
 ```
 
-The trusted comment minisign prints must name the version you downloaded.
+The trusted comment minisign prints must say `aule` and the version you downloaded.
 
 ## Rotating the key
 
