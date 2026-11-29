@@ -2,9 +2,31 @@
 
 Keeps a fixed number of GitHub Actions self-hosted runners ready on machines you own, on Linux and macOS. Each runner is ephemeral and single-use, gets a clean workspace, and runs under a dedicated, unprivileged user. You install one Rust binary with `cargo`, `brew` or `apt`.
 
-Status: **v0.1** (Linux). The design and roadmap are in [SPEC.md](SPEC.md).
+Status: **v0.1.0**, on Linux and macOS. The design and roadmap are in [SPEC.md](SPEC.md).
 
-## Install (Linux, from source)
+## Install
+
+With Homebrew, on macOS or Linux:
+
+```sh
+brew install reka18/tap/aule
+sudo "$(brew --prefix)/opt/aule/bin/aule" init   # adds a pool, installs the service, starts aulë
+```
+
+With apt, on Debian or Ubuntu (amd64 or arm64), from [reka18/apt](https://github.com/reka18/apt):
+
+```sh
+sudo install -d -m 755 /etc/apt/keyrings
+sudo curl -fsSL https://raw.githubusercontent.com/reka18/apt/main/reka18-apt.asc -o /etc/apt/keyrings/reka18-apt.asc
+echo "deb [signed-by=/etc/apt/keyrings/reka18-apt.asc] https://github.com/reka18/apt/releases/download/stable ./" \
+  | sudo tee /etc/apt/sources.list.d/reka18.list
+sudo apt update && sudo apt install aule
+sudo aule init                     # adds a pool, then starts aulë
+```
+
+The package installs the binary, the systemd unit (not started), `/etc/aule` and group `aule`. Each release's `SHA256SUMS` is signed with minisign; [RELEASING.md](RELEASING.md#checking-a-download) says how to check a download.
+
+From source, on Linux:
 
 ```sh
 cargo build --release
@@ -28,6 +50,6 @@ aule resume [--pool P]
 sudo systemctl stop aule                 # drains, then forces after shutdown_grace
 ```
 
-In a workflow, target a pool by its labels: `runs-on: [self-hosted, my-label]`.
+In a workflow, target a pool by its labels: `runs-on: [self-hosted, my-label]`. A pool with `generic_labels = false` takes only jobs that name its own labels, so target it with `runs-on: my-label`.
 
 Named for Aulë, the smith of the Valar.

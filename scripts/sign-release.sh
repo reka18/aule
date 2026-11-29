@@ -35,7 +35,7 @@
 #                           printed it (required, except for --check)
 #   AULE_TEAM_ID       the Apple Team ID the macOS binaries must be
 #                           signed by (required, except for --check)
-#   AULE_MINISIGN_KEY  the secret key (default ~/.minisign/aule.key);
+#   AULE_MINISIGN_KEY  the secret key (default ~/.minisign/tailbus.key);
 #                           minisign asks for its password
 #   AULE_REPO          GitHub repo (default reka18/aule)
 #   AULE_DRY_RUN=1     download, check and sign, but upload nothing; the
@@ -53,7 +53,7 @@ tag="$1"
 case "$tag" in v*|--check) ;; -*) die "usage: $0 TAG | --check" ;; *) tag="v$tag" ;; esac
 version="${tag#v}"
 repo="${AULE_REPO:-reka18/aule}"
-key="${AULE_MINISIGN_KEY:-${HOME}/.minisign/aule.key}"
+key="${AULE_MINISIGN_KEY:-${HOME}/.minisign/tailbus.key}"
 dry="${AULE_DRY_RUN:-0}"
 root=$(cd "$(dirname "$0")/.." && pwd)
 pubfile="${root}/packaging/release_key.pub"
