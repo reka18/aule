@@ -1,0 +1,14 @@
+# The minisign public keys that sign aulë releases. scripts/sign-release.sh
+# refuses to upload a signature that doesn't verify with a key listed here,
+# and anyone can check a download against them (RELEASING.md, "Checking a
+# download").
+#
+# One key per line: the second line of the key's .pub file (56 characters,
+# starting with RW). Lines starting with # and blank lines are ignored. List
+# two keys while rotating from one to the next.
+#
+# The aulë release key: ~/.minisign/aule.pub on the Mac that holds its
+# secret key (~/.minisign/aule.key) and signs every release's SHA256SUMS
+# with scripts/sign-release.sh. Not made yet: RELEASING.md, "One-time
+# setup", says how.
+PLACEHOLDER
