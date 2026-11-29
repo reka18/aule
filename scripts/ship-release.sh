@@ -21,8 +21,9 @@
 #   5. Points the Homebrew tap's formula at the published release, as a
 #      signed commit.
 #   6. Adds the release's .deb packages to the apt repository
-#      (scripts/update-apt.sh; gpg asks for the apt key's passphrase), as a
-#      signed commit.
+#      (scripts/update-apt.sh), whose packages are assets of a GitHub
+#      release on reka18/apt. The apt key's passphrase is checked in step 1,
+#      before anything is public.
 #
 # The BUILT-SHA256SUMS hash defaults to the one of dist/<version>/ on this
 # Mac, which is where release.sh built it. Building elsewhere, pass the hash
@@ -75,6 +76,14 @@ say "keychain: unlocked"
 # The apt step needs these at the end; find out now, not after publishing.
 cargo deb --version >/dev/null 2>&1 || die "cargo-deb not found (cargo install --locked cargo-deb)"
 command -v gpg >/dev/null || die "gpg not found (brew install gnupg)"
+command -v gh >/dev/null 2>&1 || die "gh is not installed (brew install gh)"
+# publish.sh --check signs a test message, so a wrong apt passphrase stops
+# the release here, before it's public (gpg-agent then remembers it).
+aptdir=$(mktemp -d)
+git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+    clone --quiet "https://github.com/$aptrepo.git" "$aptdir" || die "cannot clone $aptrepo"
+"$aptdir/scripts/publish.sh" --check \
+    || die "the apt key check failed ($aptrepo's scripts/publish.sh --check; export GPG_TTY=\$(tty) first)"
 
 command -v gh >/dev/null 2>&1 || die "gh is not installed (brew install gh)"
 draft=$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft 2>/dev/null) || {
@@ -205,20 +214,8 @@ rm -rf "$tapdir"
 # ------------------------------------------------------------- apt
 
 step "apt repository $aptrepo"
-aptdir=$(mktemp -d)
-gitgh clone --quiet "https://github.com/$aptrepo.git" "$aptdir" || die "cannot clone $aptrepo"
-"$aptdir/scripts/publish.sh" --check || die "the apt key check failed ($aptrepo's scripts/publish.sh --check)"
+# publish.sh uploads to the repository's release; nothing is committed.
 scripts/update-apt.sh "$tag" "$aptdir" || die "update-apt.sh failed"
-git -C "$aptdir" add -A
-if git -C "$aptdir" diff --cached --quiet; then
-    say "the apt repository already has $version"
-else
-    set -- -c "user.name=$name" -c "user.email=$email" -c commit.gpgsign=true
-    [ -z "$key" ] || set -- "$@" -c "user.signingkey=$key"
-    git -C "$aptdir" "$@" commit -q -m "aule $version"
-    gitgh -C "$aptdir" push -q origin HEAD
-    say "apt repository updated to $version"
-fi
 rm -rf "$aptdir"
 
 step "done"

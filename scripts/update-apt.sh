@@ -4,17 +4,19 @@
 #
 #   scripts/update-apt.sh vX.Y.Z APT_CHECKOUT
 #
-# APT_CHECKOUT is a clone of reka18/apt. ship-release.sh clones it, runs
-# this, then commits and pushes the result.
+# APT_CHECKOUT is a clone of reka18/apt. ship-release.sh clones it and runs
+# this; the checkout's scripts/publish.sh uploads the packages and the
+# signed index to that repository's GitHub release. Nothing is committed.
 #
 # The packages hold the released Linux binaries, nothing rebuilt: this
 # downloads the published release's SHA256SUMS, its minisign signature and
 # the two Linux tarballs, and refuses unless the signature verifies with a
 # key in packaging/release_key.pub, its trusted comment names this version,
 # and each tarball matches SHA256SUMS. cargo-deb then packages each binary
-# with the tag's own Cargo.toml ([package.metadata.deb]) and files, and the
-# apt checkout's scripts/publish.sh adds them and signs the index (gpg asks
-# for the apt key's passphrase).
+# with the tag's own Cargo.toml ([package.metadata.deb]) and files, with
+# SOURCE_DATE_EPOCH set to the tag's commit time so a re-run builds the same
+# bytes, and the apt checkout's scripts/publish.sh adds them and signs the
+# index (gpg asks for the apt key's passphrase).
 set -eu
 
 die() { printf 'update-apt: error: %s\n' "$*" >&2; exit 1; }
@@ -83,6 +85,12 @@ mkdir "$src"
 git -C "$root" archive --format=tar "$tag" | tar -x -C "$src"
 grep -q '^\[package\.metadata\.deb\]' "$src/Cargo.toml" \
     || die "$tag's Cargo.toml has no [package.metadata.deb]: that release predates apt packaging"
+
+# File times in the package come from the tag, not from today, so building
+# again on another day makes the same package (publish.sh refuses a
+# published version whose bytes changed).
+SOURCE_DATE_EPOCH=$(git -C "$root" log -1 --format=%ct "$tag") || die "cannot read $tag's commit time"
+export SOURCE_DATE_EPOCH
 
 mkdir "$work/debs"
 for t in $targets; do
