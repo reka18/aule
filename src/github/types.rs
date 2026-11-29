@@ -72,8 +72,9 @@ pub(crate) struct RunnerGroupList {
 
 /// Body of `POST …/actions/runners/generate-jitconfig`.
 ///
-/// `labels` must include `self-hosted`, the OS and the architecture: a JIT
-/// runner gets exactly these labels and no defaults (SPEC §5.2).
+/// A JIT runner gets exactly `labels` and no defaults (SPEC §5.2), so
+/// `self-hosted`, the OS and the arch are in it unless the pool sets
+/// `generic_labels = false`.
 #[derive(Debug, Clone, Serialize)]
 pub struct JitRequest {
     pub name: String,

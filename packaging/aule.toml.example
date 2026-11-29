@@ -10,6 +10,7 @@ scope = { org = "YourOrg" }        # or { repo = "owner/name" }
 auth = { token_file = "/etc/aule/secrets/example.token" }   # chmod 600, root-owned
 slots = 2
 labels = ["my-label"]             # runners also get self-hosted, the OS and the arch
+# generic_labels = false          # without those: only jobs naming my-label (runs-on: my-label)
 user = "aule-example"             # an unprivileged user that jobs run as
 # runner_group = "Default"
 # path_prepend = ["~/.cargo/bin"]

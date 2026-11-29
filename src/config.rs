@@ -59,6 +59,12 @@ pub struct PoolConfig {
     pub slots: u32,
     #[serde(default)]
     pub labels: Vec<String>,
+    /// Whether runners also get `self-hosted`, the OS and the arch. With
+    /// them (the default) the pool takes any job asking only for those,
+    /// such as `runs-on: [self-hosted, macOS]`; without, only jobs naming
+    /// its own labels (`runs-on: my-label`), so it needs at least one.
+    #[serde(default = "yes")]
+    pub generic_labels: bool,
     #[serde(default = "default_group")]
     pub runner_group: String,
     pub name_prefix: Option<String>,
@@ -317,6 +323,11 @@ fn pool_problems(
             pool.slots
         )));
     }
+    if !pool.generic_labels && pool.labels.is_empty() {
+        p.push(at(
+            "generic_labels = false needs at least one label of its own".into(),
+        ));
+    }
     for l in &pool.labels {
         if l.is_empty() || l.contains(',') || l.chars().any(char::is_whitespace) {
             p.push(at(format!(
@@ -482,7 +493,8 @@ pub struct PoolPlan {
     pub require_tools: Vec<String>,
 }
 
-/// The labels every runner gets before the configured ones.
+/// The labels a runner gets before the configured ones, unless its pool
+/// sets `generic_labels = false`.
 #[must_use]
 pub fn default_labels(os: &str, arch: &str) -> Vec<String> {
     let os = match os {
@@ -538,7 +550,11 @@ impl Config {
                 }
                 (None, None) => unreachable!("validated"),
             };
-            let mut labels = default_labels(std::env::consts::OS, std::env::consts::ARCH);
+            let mut labels = if pool.generic_labels {
+                default_labels(std::env::consts::OS, std::env::consts::ARCH)
+            } else {
+                Vec::new()
+            };
             for l in &pool.labels {
                 if !labels.iter().any(|x| x.eq_ignore_ascii_case(l)) {
                     labels.push(l.clone());
@@ -704,6 +720,34 @@ user   = "aule-web"
         assert_eq!(c.shutdown_grace, Duration::from_secs(21600));
         assert_eq!(c.version_policy(), VersionPolicy::Latest);
         assert_eq!(c.pools["skeptic"].caches[1].keep_newest_per_tool, Some(2));
+    }
+
+    #[test]
+    fn without_generic_labels_runners_get_only_the_pool_s_own() {
+        let cfg = EXAMPLE.replace(
+            "labels       = [\"skeptic-baremetal\"]",
+            "labels       = [\"skeptic-baremetal\"]\ngeneric_labels = false",
+        );
+        assert_ne!(cfg, EXAMPLE, "the example changed; update this test");
+        let plans = parse(&cfg).plan("abc123", &FakeUsers).unwrap();
+        let sk = plans.iter().find(|p| p.spec.name == "skeptic").unwrap();
+        assert_eq!(sk.spec.slots[0].labels, ["skeptic-baremetal"]);
+    }
+
+    #[test]
+    fn no_generic_labels_needs_a_label_of_its_own() {
+        let cfg = EXAMPLE.replace(
+            "labels       = [\"skeptic-baremetal\"]",
+            "generic_labels = false",
+        );
+        assert_ne!(cfg, EXAMPLE, "the example changed; update this test");
+        let problems = parse(&cfg).problems();
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("generic_labels = false needs at least one label")),
+            "{problems:?}"
+        );
     }
 
     #[test]

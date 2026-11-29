@@ -277,6 +277,7 @@ fn happy(last: &str) -> Vec<&str> {
         GOOD,
         "<default>",
         "<default>",
+        "<default>",
         "4",
         "nobody",
         "y",
@@ -467,6 +468,7 @@ async fn a_missing_user_is_created_and_a_privileged_one_refused() {
         GOOD,
         "<default>",
         "<default>",
+        "<default>",
         "2",
         "admin-person",
         "aule-new",
@@ -522,8 +524,8 @@ async fn declining_the_summary_changes_nothing() {
     let gh = github().await;
     let dir = tempfile::tempdir().unwrap();
     let mut answers = happy("y");
-    answers[10] = "n"; // "Apply these changes?"
-    answers.truncate(11);
+    answers[11] = "n"; // "Apply these changes?"
+    answers.truncate(12);
     let mut s = Script::new(&answers);
     let err = init::run(
         &mut s,
@@ -611,8 +613,9 @@ async fn a_pool_without_a_label_of_its_own_needs_a_yes() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = dir.path().join("aule.toml");
     let mut answers = happy("y");
-    // No label, refuse the warning, no label again, accept.
-    answers.splice(4..5, ["", "n", "", "y"]);
+    // No label, refuse the warning, no label again, accept. With no
+    // label, the generic-labels question isn't asked.
+    answers.splice(4..6, ["", "n", "", "y"]);
     let mut s = Script::new(&answers);
     init::run(&mut s, &FakeHost::new(), &cfg, Some(&gh.uri()))
         .await
@@ -706,4 +709,54 @@ async fn a_new_config_folder_is_not_made_root_only_like_its_secrets() {
     assert_eq!(mode(&etc.join("secrets")), 0o700);
     // As the umask leaves it (755 under the usual 022), not 700.
     assert_ne!(mode(&etc), 0o700);
+}
+
+#[tokio::test]
+async fn a_pool_can_take_only_jobs_that_name_its_labels() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("aule.toml");
+    let mut answers = happy("y");
+    answers[5] = "y";
+    let mut s = Script::new(&answers);
+    init::run(&mut s, &FakeHost::new(), &cfg, Some(&gh.uri()))
+        .await
+        .unwrap();
+    let log = s.text();
+    let c = Config::load(&cfg).unwrap();
+    let p = &c.pools["auditramp"];
+    assert!(!p.generic_labels, "{log}");
+    assert_eq!(p.labels, ["auditramp"]);
+    assert!(
+        std::fs::read_to_string(&cfg)
+            .unwrap()
+            .contains("generic_labels = false"),
+    );
+    assert!(
+        log.lines()
+            .any(|l| l == "In workflows, target it with: runs-on: auditramp"),
+        "{log}"
+    );
+}
+
+#[tokio::test]
+async fn by_default_a_pool_keeps_the_generic_labels() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("aule.toml");
+    let mut s = Script::new(&happy("y"));
+    init::run(&mut s, &FakeHost::new(), &cfg, Some(&gh.uri()))
+        .await
+        .unwrap();
+    assert!(Config::load(&cfg).unwrap().pools["auditramp"].generic_labels);
+    assert!(
+        !std::fs::read_to_string(&cfg)
+            .unwrap()
+            .contains("generic_labels"),
+        "the default isn't written out"
+    );
+    assert!(
+        s.text()
+            .contains("Take only jobs that name this pool's labels")
+    );
 }

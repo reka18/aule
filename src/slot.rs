@@ -62,7 +62,8 @@ pub struct SlotSpec {
     pub pool: String,
     pub index: u32,
     pub scope: Scope,
-    /// Every label, including `self-hosted`, OS and arch: JIT adds none.
+    /// Every label (with `self-hosted`, OS and arch unless the pool sets
+    /// `generic_labels = false`): JIT adds none.
     pub labels: Vec<String>,
     pub runner_group_id: u64,
     pub name_prefix: String,
