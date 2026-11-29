@@ -113,8 +113,15 @@ fn auto() -> String {
 fn default_state_dir() -> PathBuf {
     "/var/lib/aule".into()
 }
-fn default_socket() -> PathBuf {
-    "/run/aule/aule.sock".into()
+/// Where the control socket goes when the config doesn't say.
+#[must_use]
+pub fn default_socket() -> PathBuf {
+    // macOS has no /run (and its root volume is read-only).
+    if cfg!(target_os = "macos") {
+        "/var/run/aule/aule.sock".into()
+    } else {
+        "/run/aule/aule.sock".into()
+    }
 }
 fn default_api_url() -> String {
     "https://api.github.com".into()
