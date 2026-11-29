@@ -1,0 +1,11 @@
+#!/bin/sh
+# Members of group aule can run `aule status` and `aule drain`; /etc/aule
+# holds the config and, in secrets/, the root-only GitHub tokens. The same
+# as packaging/install.sh does.
+set -e
+if [ "$1" = configure ]; then
+    getent group aule >/dev/null || groupadd --system aule
+    install -d -m 755 /etc/aule
+    install -d -m 700 /etc/aule/secrets
+fi
+#DEBHELPER#

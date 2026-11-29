@@ -45,3 +45,30 @@ module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 # `mode & 0o077 == 0` reads better as a permission check than trailing_zeros().
 verbose_bit_mask = "allow"
+
+# The .deb packages for the apt repository (scripts/update-apt.sh), built
+# from the released static Linux binaries. The package installs the systemd
+# unit without enabling or starting it: `sudo aule init` does that once
+# there's a pool to run.
+[package.metadata.deb]
+maintainer = "reka18 <reka18@users.noreply.github.com>"
+copyright = "2026 Skeptic Dog Software, Ltd. Co."
+section = "devel"
+depends = ""
+suggests = "docker.io | docker-ce"
+extended-description = """\
+aulë keeps a fixed number of ephemeral, single-use GitHub Actions runners \
+ready on a machine you own, each under a dedicated unprivileged user. After \
+installing, run `sudo aule init`: it adds a pool step by step, then starts \
+the aule service."""
+maintainer-scripts = "packaging/deb"
+# An upgrade leaves the running aulë alone: restarting it drains, which can
+# take as long as the longest job, and apt would wait for that. The new
+# binary runs from the next `sudo systemctl restart aule` or boot.
+systemd-units = { unit-scripts = "packaging/deb", enable = false, start = false, restart-after-upgrade = false, stop-on-upgrade = false }
+assets = [
+    ["target/release/aule", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/aule/", "644"],
+    ["SPEC.md", "usr/share/doc/aule/", "644"],
+    ["packaging/aule.toml.example", "usr/share/doc/aule/", "644"],
+]
