@@ -2,7 +2,7 @@
 //! this machine. It checks every answer against GitHub as it goes, shows
 //! exactly what it will change, and only then writes anything.
 //!
-//! Prompts and host actions (users, systemd) sit behind [`Prompt`] and
+//! Prompts and host actions (users, the service) sit behind [`Prompt`] and
 //! [`Host`], so the whole wizard runs in tests with scripted answers.
 
 use std::fmt::Write as _;
@@ -71,12 +71,7 @@ fn io_err(e: dialoguer::Error) -> std::io::Error {
 }
 
 /// The aulë service's state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Service {
-    NotInstalled,
-    Inactive,
-    Active,
-}
+pub use crate::service::State as Service;
 
 /// What the wizard needs from the machine.
 pub trait Host {
@@ -120,66 +115,19 @@ impl Host for System {
         })
     }
     fn create_user(&self, name: &str) -> std::io::Result<()> {
-        let home = format!("/home/{name}");
-        run_cmd(
-            "useradd",
-            &[
-                "--create-home",
-                "--home-dir",
-                &home,
-                "--shell",
-                "/bin/bash",
-                "--user-group",
-                name,
-            ],
-        )?;
-        run_cmd("passwd", &["-l", name])?;
-        run_cmd("chmod", &["750", &home])
+        crate::service::create_user(name)
     }
     fn docker_available(&self) -> bool {
-        Path::new("/var/run/docker.sock").exists()
+        crate::service::docker_group_access()
     }
     fn cpus(&self) -> u32 {
         std::thread::available_parallelism().map_or(1, |n| u32::try_from(n.get()).unwrap_or(1))
     }
     fn service(&self) -> Service {
-        let installed = std::process::Command::new("systemctl")
-            .args(["cat", "aule.service"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !installed {
-            return Service::NotInstalled;
-        }
-        let active = std::process::Command::new("systemctl")
-            .args(["is-active", "--quiet", "aule"])
-            .status()
-            .is_ok_and(|s| s.success());
-        if active {
-            Service::Active
-        } else {
-            Service::Inactive
-        }
+        crate::service::state()
     }
     fn start_service(&self, restart: bool) -> std::io::Result<()> {
-        if restart {
-            run_cmd("systemctl", &["restart", "aule"])
-        } else {
-            run_cmd("systemctl", &["enable", "--now", "aule"])
-        }
-    }
-}
-
-fn run_cmd(cmd: &str, args: &[&str]) -> std::io::Result<()> {
-    let st = std::process::Command::new(cmd).args(args).status()?;
-    if st.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(format!(
-            "{cmd} {} failed ({st})",
-            args.join(" ")
-        )))
+        crate::service::start(restart)
     }
 }
 
@@ -189,6 +137,8 @@ pub enum Error {
     NotRoot,
     #[error("setup cancelled; nothing was changed")]
     Cancelled,
+    #[error("the token from --token-file can't be used, so nothing was changed: {0}")]
+    BadToken(String),
     #[error("the existing config has problems; fix them first:\n{0}")]
     BadConfig(String),
     #[error("{0}")]
@@ -230,6 +180,19 @@ pub async fn run(
     config_path: &Path,
     api_url: Option<&str>,
 ) -> Result<Done, Error> {
+    run_with_token(prompt, host, config_path, api_url, None).await
+}
+
+/// [`run`], with the token already given (`aule init --token-file`) instead
+/// of asked for. It's checked the same way; a token that fails is an error,
+/// not a prompt to try another.
+pub async fn run_with_token(
+    prompt: &mut dyn Prompt,
+    host: &dyn Host,
+    config_path: &Path,
+    api_url: Option<&str>,
+    token: Option<String>,
+) -> Result<Done, Error> {
     if !host.is_root() {
         return Err(Error::NotRoot);
     }
@@ -254,7 +217,7 @@ pub async fn run(
         .or(existing.api_url.clone())
         .unwrap_or_else(|| "https://api.github.com".into());
 
-    let (a, token) = ask_all(prompt, host, &existing, &api).await?;
+    let (a, token) = ask_all(prompt, host, &existing, &api, token).await?;
     apply(prompt, host, config_path, &existing, &a, &token, &api)?;
     finish(prompt, host, config_path, &a).await
 }
@@ -265,9 +228,13 @@ async fn ask_all(
     host: &dyn Host,
     existing: &Existing,
     api: &str,
+    given_token: Option<String>,
 ) -> Result<(PoolAnswers, String), Error> {
     let scope = ask_scope(prompt)?;
-    let (client, token) = ask_token(prompt, &scope, api).await?;
+    let (client, token) = match given_token {
+        Some(t) => given(prompt, &scope, api, t).await?,
+        None => ask_token(prompt, &scope, api).await?,
+    };
     let scope = match client.canonical_scope(&scope).await {
         Ok(canonical) => {
             if canonical != scope {
@@ -379,12 +346,16 @@ async fn finish(
 
     let service = host.service();
     if doctor_failures > 0 {
-        prompt.say("\nFix the failed checks, then start aulë with: sudo systemctl restart aule");
+        prompt.say(&format!(
+            "\nFix the failed checks, then start aulë with: {}",
+            crate::service::RESTART_COMMAND
+        ));
     } else {
         match service {
-            Service::NotInstalled => prompt.say(
-                "\nThe aule service isn't installed: run packaging/install.sh, then sudo systemctl enable --now aule",
-            ),
+            Service::NotInstalled => prompt.say(&format!(
+                "\nThe aule service isn't installed: run packaging/install.sh, then {}",
+                crate::service::ENABLE_COMMAND
+            )),
             Service::Inactive => {
                 if prompt.confirm("Start aulë now (and at every boot)?", true)? {
                     host.start_service(false)?;
@@ -392,7 +363,10 @@ async fn finish(
                 }
             }
             Service::Active => {
-                if prompt.confirm("Restart aulë to start the new pool? Running jobs finish first.", true)? {
+                if prompt.confirm(
+                    "Restart aulë to start the new pool? Running jobs finish first.",
+                    true,
+                )? {
                     host.start_service(true)?;
                     prompt.say("✓ restarted aulë");
                 }
@@ -515,6 +489,24 @@ fn token_help(scope: &Scope) -> String {
              resource owner: {owner}; repository {owner}/{repo}; permission \"Administration\": Read and write.\n  \
              (A classic token needs the repo scope.)"
         ),
+    }
+}
+
+/// Checks a token given up front.
+async fn given(
+    prompt: &mut dyn Prompt,
+    scope: &Scope,
+    api: &str,
+    token: String,
+) -> Result<(Client, String), Error> {
+    let client = Client::with_base(api, Secret::new(token.clone()))
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    match check_token(&client, scope).await {
+        Ok(summary) => {
+            prompt.say(&format!("  ✓ {summary}"));
+            Ok((client, token))
+        }
+        Err(why) => Err(Error::BadToken(format!("{why}\n{}", token_help(scope)))),
     }
 }
 

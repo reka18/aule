@@ -543,3 +543,49 @@ async fn it_refuses_to_run_without_root() {
     .unwrap_err();
     assert!(err.to_string().contains("sudo aule init"));
 }
+
+#[tokio::test]
+async fn a_token_from_a_file_is_used_without_asking_for_one() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("aule.toml");
+    let host = FakeHost::new();
+    // The happy path minus the token answer.
+    let answers: Vec<&str> = happy("y").into_iter().filter(|a| *a != GOOD).collect();
+    let mut s = Script::new(&answers);
+    let done = init::run_with_token(&mut s, &host, &cfg, Some(&gh.uri()), Some(GOOD.into()))
+        .await
+        .unwrap();
+    let log = s.text();
+    assert_eq!(done.doctor_failures, 0, "{log}");
+    assert!(!log.contains("Token (input is hidden)"), "{log}");
+    assert!(log.contains("✓ token for"), "{log}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("secrets/auditramp.token"))
+            .unwrap()
+            .trim(),
+        GOOD
+    );
+}
+
+#[tokio::test]
+async fn a_token_from_a_file_that_github_rejects_stops_the_wizard() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let err = init::run_with_token(
+        &mut Script::new(&["0", "auditRAMP"]),
+        &FakeHost::new(),
+        &dir.path().join("aule.toml"),
+        Some(&gh.uri()),
+        Some(NO_PERMISSION.into()),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::BadToken(_)), "{err}");
+    assert!(err.to_string().contains("can't manage runners"), "{err}");
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        0,
+        "something was written"
+    );
+}

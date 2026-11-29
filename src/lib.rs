@@ -9,5 +9,6 @@ pub mod init;
 pub mod ipc;
 pub mod runner;
 pub mod secret;
+pub mod service;
 pub mod slot;
 pub mod supervisor;

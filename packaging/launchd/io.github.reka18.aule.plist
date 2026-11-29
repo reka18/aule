@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  aulë as a macOS system service (launchd daemon). Installed by
+  packaging/install.sh to /Library/LaunchDaemons/, root:wheel, mode 644.
+
+  Start now and at every boot:
+    sudo launchctl bootstrap system /Library/LaunchDaemons/io.github.reka18.aule.plist
+  Restart (running jobs finish first; launchd starts it again):
+    sudo launchctl kill TERM system/io.github.reka18.aule
+  Stop and unload (drains the same way):
+    sudo launchctl bootout system/io.github.reka18.aule
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.github.reka18.aule</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/aule</string>
+    <string>run</string>
+    <string>--config</string>
+    <string>/etc/aule/aule.toml</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>AULE_LOG</key>
+    <string>info</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <!-- Started again whenever it exits, as systemd's Restart=always. -->
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <!--
+    Stopping sends SIGTERM; aulë drains (idle runners stop at once, running
+    jobs finish) and forces after shutdown_grace in aule.toml. launchd only
+    SIGKILLs after this many seconds, so keep it longer than that (6h15m).
+  -->
+  <key>ExitTimeOut</key>
+  <integer>22500</integer>
+  <key>StandardOutPath</key>
+  <string>/var/log/aule.log</string>
+  <key>StandardErrorPath</key>
+  <string>/var/log/aule.log</string>
+</dict>
+</plist>

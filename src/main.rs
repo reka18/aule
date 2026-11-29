@@ -33,7 +33,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Add a pool of runners to this machine, step by step (run with sudo).
-    Init,
+    Init {
+        /// Read the GitHub token from this file instead of asking for it.
+        /// The wizard saves its own copy under /etc/aule/secrets.
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+    },
     /// Run the daemon in the foreground (what the service runs).
     Run,
     /// Show each pool's health and what each slot is doing.
@@ -67,7 +72,7 @@ enum Command {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Command::Init => init(&cli.config).await,
+        Command::Init { token_file } => init(&cli.config, token_file.as_deref()).await,
         Command::Run => run(&cli.config).await,
         Command::Status { json } => status(&cli.config, json).await,
         Command::Doctor { pool } => doctor_cmd(&cli.config, pool.as_deref()).await,
@@ -78,8 +83,16 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn init(config: &Path) -> ExitCode {
-    match aule::init::run(&mut aule::init::Terminal, &aule::init::System, config, None).await {
+async fn init(config: &Path, token_file: Option<&Path>) -> ExitCode {
+    let token = match token_file.map(std::fs::read_to_string).transpose() {
+        Ok(t) => t.map(|t| t.trim().to_owned()),
+        Err(e) => {
+            eprintln!("aule: can't read the token file: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let (mut prompt, host) = (aule::init::Terminal, aule::init::System);
+    match aule::init::run_with_token(&mut prompt, &host, config, None, token).await {
         Ok(done) if done.doctor_failures == 0 => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
         Err(e) => {
@@ -96,6 +109,8 @@ async fn run(config: &Path) -> ExitCode {
                 .unwrap_or_else(|_| "info".into()),
         )
         .with_target(false)
+        // Colors only on a terminal, not in launchd's log file or a pipe.
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
     let (tx, rx) = watch::channel(0u32);
     tokio::spawn(async move {
@@ -126,7 +141,7 @@ async fn run(config: &Path) -> ExitCode {
 /// The socket path from the config, or the default if the config can't be read
 /// (status and drain don't need the rest of it).
 fn socket(config: &Path) -> PathBuf {
-    Config::load(config).map_or_else(|_| "/run/aule/aule.sock".into(), |c| c.socket)
+    Config::load(config).map_or_else(|_| aule::config::default_socket(), |c| c.socket)
 }
 
 async fn status(config: &Path, json: bool) -> ExitCode {
