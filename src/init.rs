@@ -388,12 +388,16 @@ async fn finish(
 ) -> Result<Done, Error> {
     prompt.say("\nChecking the new pool (aule doctor):");
     let checks = doctor::run(config_path, Some(&a.name), host.doctor_env()).await;
+    let service = host.service();
     for c in &checks {
+        // No service yet: init offers to install it just below.
+        if matches!(service, Service::NotInstalled) && c.what == doctor::SERVICE_BINARY {
+            continue;
+        }
         prompt.say(&format!("  {c}"));
     }
     let doctor_failures = checks.iter().filter(|c| c.status == Status::Fail).count();
 
-    let service = host.service();
     if doctor_failures > 0 {
         prompt.say(&format!(
             "\nFix the failed checks, then start aulë with: {}",

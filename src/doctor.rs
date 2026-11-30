@@ -205,11 +205,14 @@ pub async fn run(config_path: &Path, pool: Option<&str>, env: &dyn Env) -> Vec<C
     out
 }
 
-/// The binary the service runs (SPEC §6). It runs as root, so it fails if
-/// anyone else could change it. It warns if it isn't this binary: after an
-/// upgrade the service may still run an old copy.
+/// The name of the check on the binary the service runs.
+pub const SERVICE_BINARY: &str = "service binary";
+
+/// The binary the service runs (SPEC §6). It runs as root, so doctor says
+/// if anyone else could change it. It also warns if it isn't this binary:
+/// after an upgrade the service may still run an old copy.
 fn service_check(env: &dyn Env) -> Check {
-    let what = "service binary";
+    let what = SERVICE_BINARY;
     let bin = match env.service_binary() {
         Ok(Some(b)) => b,
         Ok(None) => {
@@ -235,21 +238,42 @@ fn service_check(env: &dyn Env) -> Check {
             format!("the service runs {shown}, which isn't an absolute path"),
         );
     }
-    if !std::fs::metadata(&bin).is_ok_and(|m| m.is_file()) {
-        return check(
-            Status::Fail,
-            what,
-            format!("the service runs {shown}, which isn't a file"),
-        );
+    match std::fs::metadata(&bin) {
+        Ok(m) if m.is_file() => {}
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            // Such as a folder a non-root admin can't look into.
+            return check(Status::Warn, what, format!("can't check {shown}: {e}"));
+        }
+        _ => {
+            return check(
+                Status::Fail,
+                what,
+                format!("the service runs {shown}, which isn't a file"),
+            );
+        }
     }
-    if let Some(why) = env.not_root_only(&bin) {
+    // A wrapper (nice, env, a shell) starts aulë: its own file says nothing
+    // about aulë's, and no fix below may name it as a place to install to.
+    if bin.file_name() != Some(std::ffi::OsStr::new("aule")) {
         return check(
-            Status::Fail,
+            Status::Warn,
             what,
             format!(
-                "the service runs {shown} as root, but {why}: whoever can change it gets root. \
-                 Install a copy only root can change (sudo install -o root -m 755 {shown} \
-                 /usr/local/bin/aule) and point the service at it"
+                "the service starts {shown}, not aule directly, so doctor can't tell which \
+                 aule it runs or whether only root can change it"
+            ),
+        );
+    }
+    // A warning for now: `aule init` can't yet move the service to another
+    // binary, and it won't start aulë after a failed check.
+    if let Some(why) = env.not_root_only(&bin) {
+        return check(
+            Status::Warn,
+            what,
+            format!(
+                "the service runs {shown} as root, but {why}: whoever can change it gets \
+                 root. Don't copy that file. Install a build you trust where only root can \
+                 change it, and point the service at that"
             ),
         );
     }
@@ -1073,10 +1097,13 @@ mod tests {
     #[test]
     fn the_service_binary_must_be_root_only_and_should_be_this_one() {
         let dir = tempfile::tempdir().unwrap();
+        for d in ["installed", "same", "newer"] {
+            std::fs::create_dir(dir.path().join(d)).unwrap();
+        }
         let (bin, same, newer) = (
-            dir.path().join("installed"),
-            dir.path().join("same"),
-            dir.path().join("newer"),
+            dir.path().join("installed/aule"),
+            dir.path().join("same/aule"),
+            dir.path().join("newer/aule"),
         );
         std::fs::write(&bin, "aule 1").unwrap();
         std::fs::write(&same, "aule 1").unwrap();
@@ -1111,11 +1138,27 @@ mod tests {
         );
         assert!(c.detail.contains(crate::service::RESTART_COMMAND), "{c}");
 
-        // Someone else can change it: a failure, whatever its contents.
-        let c = service(&bin, &bin, Some("/x belongs to ray"));
-        assert_eq!(c.status, Status::Fail, "{c}");
-        assert!(c.detail.contains("/x belongs to ray"), "{c}");
-        assert!(c.detail.contains("gets root"), "{c}");
+        // Someone else can change it: a warning whatever its contents,
+        // and no command that would copy the suspect file.
+        for exe in [&bin, &newer] {
+            let c = service(&bin, exe, Some("/x belongs to ray"));
+            assert_eq!(c.status, Status::Warn, "{c}");
+            assert!(c.detail.contains("/x belongs to ray"), "{c}");
+            assert!(c.detail.contains("gets root"), "{c}");
+            assert!(!c.detail.contains("sudo install"), "{c}");
+        }
+    }
+
+    #[test]
+    fn a_wrapper_in_the_service_definition_is_never_an_install_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let (nice, exe) = (dir.path().join("nice"), dir.path().join("aule"));
+        std::fs::write(&nice, "nice").unwrap();
+        std::fs::write(&exe, "aule").unwrap();
+        let c = service(&nice, &exe, None);
+        assert_eq!(c.status, Status::Warn, "{c}");
+        assert!(c.detail.contains("not aule directly"), "{c}");
+        assert!(!c.detail.contains("sudo install"), "{c}");
     }
 
     #[test]
@@ -1123,7 +1166,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("aule");
         std::fs::write(&exe, "aule").unwrap();
-        for bin in [dir.path().join("gone"), dir.path().to_path_buf()] {
+        // A file can't be looked inside: not "missing", so not a failure.
+        let c = service(&exe.join("aule"), &exe, None);
+        assert_eq!(c.status, Status::Warn, "{c}");
+        assert!(c.detail.contains("can't check"), "{c}");
+        for bin in [dir.path().join("gone/aule"), dir.path().to_path_buf()] {
             let c = service(&bin, &exe, None);
             assert_eq!(c.status, Status::Fail, "{c}");
             assert!(c.detail.contains("isn't a file"), "{c}");

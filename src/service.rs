@@ -293,20 +293,31 @@ pub fn render(template: &str, exe: &Path) -> std::io::Result<String> {
 }
 
 /// Why someone other than root could change what the service runs as
-/// root: the binary, or a folder above it, owned by another user or
-/// writable by group or others. `None` when only root can. Both the path
-/// and the file it links to are checked.
+/// root: the binary, a link on the way to it, or a folder above either,
+/// owned by another user or writable by group or others. `None` when only
+/// root can. Links are followed one hop at a time, so a link in the middle
+/// of the path is checked along with the folders above it and above what
+/// it points to. Anything that can't be checked counts as changeable.
 #[must_use]
 pub fn not_root_only(exe: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
-    let mut paths = vec![exe.to_path_buf()];
-    if let Ok(real) = std::fs::canonicalize(exe) {
-        paths.push(real);
+    const MAX_PATHS: usize = 400;
+    if !exe.is_absolute() {
+        return Some(format!("{} isn't an absolute path", exe.display()));
     }
-    for path in &paths {
-        for p in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-            let Ok(m) = std::fs::symlink_metadata(p) else {
+    let mut todo = vec![exe.to_path_buf()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(path) = todo.pop() {
+        for p in path.ancestors() {
+            if !seen.insert(p.to_path_buf()) {
                 continue;
+            }
+            if seen.len() > MAX_PATHS {
+                return Some(format!("{} goes through too many links", exe.display()));
+            }
+            let m = match std::fs::symlink_metadata(p) {
+                Ok(m) => m,
+                Err(e) => return Some(format!("{} can't be checked ({e})", p.display())),
             };
             if m.uid() != 0 {
                 let owner = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(m.uid()))
@@ -315,7 +326,14 @@ pub fn not_root_only(exe: &Path) -> Option<String> {
                     .map_or_else(|| format!("uid {}", m.uid()), |u| u.name);
                 return Some(format!("{} belongs to {owner}", p.display()));
             }
-            if m.mode() & 0o022 != 0 && !m.file_type().is_symlink() {
+            if m.file_type().is_symlink() {
+                let target = match std::fs::read_link(p) {
+                    Ok(t) => t,
+                    Err(e) => return Some(format!("{} can't be checked ({e})", p.display())),
+                };
+                // An absolute target replaces the folder in `join`.
+                todo.push(p.parent().unwrap_or(Path::new("/")).join(target));
+            } else if m.mode() & 0o022 != 0 {
                 return Some(format!(
                     "{} can be written by others than root",
                     p.display()
@@ -503,5 +521,39 @@ mod tests {
             assert!(not_root_only(&exe).is_some());
         }
         assert_eq!(not_root_only(Path::new("/")), None);
+        // What can't be checked counts as changeable.
+        assert!(not_root_only(Path::new("/nonexistent-aule/bin/aule")).is_some());
+        assert!(not_root_only(Path::new("bin/aule")).is_some());
+    }
+
+    #[test]
+    fn a_link_in_the_middle_of_the_path_is_followed_and_checked() {
+        // /proc/self (Linux) and /var (macOS) are root-owned links.
+        #[cfg(target_os = "linux")]
+        let (through, lands_in) = ("/proc/self/root/etc/passwd", "/etc/passwd");
+        #[cfg(target_os = "macos")]
+        let (through, lands_in) = ("/var/db/../../etc/hosts", "/etc/hosts");
+        // Root-only all the way: fine, links and all.
+        assert_eq!(not_root_only(Path::new(lands_in)), None);
+        if cfg!(target_os = "macos") {
+            assert_eq!(not_root_only(Path::new(through)), None);
+        }
+        // A link (here the tester's, or in the tester's folder) on the way
+        // to a root-only file is named, even though the file it reaches
+        // and that file's real path are root-only.
+        if !nix::unistd::geteuid().is_root() {
+            let dir = tempfile::tempdir().unwrap();
+            let link = dir.path().join("etc");
+            std::os::unix::fs::symlink("/etc", &link).unwrap();
+            let via = link.join(Path::new(lands_in).file_name().unwrap());
+            assert!(via.exists());
+            assert!(not_root_only(&via).is_some());
+        }
+        // A link loop ends.
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(dir.path().join("b"), dir.path().join("a")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("a"), dir.path().join("b")).unwrap();
+        assert!(not_root_only(&dir.path().join("a/aule")).is_some());
+        let _ = through;
     }
 }
