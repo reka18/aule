@@ -365,6 +365,109 @@ fn not_root_only_in(
     None
 }
 
+/// Where `aule init` puts a copy of aulë that only root can change, for the
+/// service to run when the installed one (a Homebrew install) isn't root's.
+pub const ROOT_COPY: &str = "/usr/local/bin/aule";
+
+/// Whether [`ROOT_COPY`] is already a root-only copy of this binary.
+#[must_use]
+pub fn copy_is_current() -> bool {
+    let dest = Path::new(ROOT_COPY);
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_file())
+        && not_root_only(dest).is_none()
+        && matches!((sha256_file(&exe), sha256_file(dest)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Copies this binary to [`ROOT_COPY`], owned by root with mode 755, and
+/// checks the result. An error if anyone but root could still change it
+/// there (a `/usr/local/bin` that isn't root's).
+pub fn install_copy() -> std::io::Result<PathBuf> {
+    let dest = Path::new(ROOT_COPY);
+    let mut src = std::fs::File::open(std::env::current_exe()?)?;
+    copy_binary(&mut src, dest, true)?;
+    if let Some(why) = not_root_only(dest) {
+        return Err(std::io::Error::other(format!(
+            "copied aulë to {ROOT_COPY}, but {why}, so it is no safer there; \
+             make that root's alone, or remove the copy"
+        )));
+    }
+    Ok(dest.to_path_buf())
+}
+
+/// Copies the open file `src` to `dest` with mode 755, and owned by root
+/// if `root_owned`. It is written under a temporary name in `dest`'s folder
+/// and renamed into place, so `dest` is never half-written, and a link at
+/// `dest` is replaced, not followed. Afterwards `dest` is read back: it
+/// must be a plain file with that mode and owner, and hash to what was
+/// read from `src`.
+pub fn copy_binary(src: &mut std::fs::File, dest: &Path, root_owned: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    let dir = dest
+        .parent()
+        .ok_or_else(|| std::io::Error::other("the copy needs a folder to go in"))?;
+    if !dir.exists() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(dir)?;
+    }
+    let tmp = dir.join(format!(".aule-copy.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut write = || -> std::io::Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        use std::io::{Read, Write};
+        // create_new: never write through a file or link someone put there.
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&tmp)?;
+        let mut hash = Sha256::new();
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+            out.write_all(&buf[..n])?;
+        }
+        if root_owned {
+            std::os::unix::fs::fchown(&out, Some(0), Some(0))?;
+        }
+        out.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        out.sync_all()?;
+        std::fs::rename(&tmp, dest)?;
+        Ok(hash.finalize().into())
+    };
+    let copied = write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    let meta = std::fs::symlink_metadata(dest)?;
+    let ok = meta.is_file()
+        && meta.mode() & 0o7777 == 0o755
+        && (!root_owned || (meta.uid() == 0 && meta.gid() == 0))
+        && sha256_file(dest)? == copied;
+    if ok {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "{} isn't the copy that was just written (something else changed it)",
+            dest.display()
+        )))
+    }
+}
+
+fn sha256_file(path: &Path) -> std::io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    std::io::copy(&mut std::fs::File::open(path)?, &mut h)?;
+    Ok(h.finalize().into())
+}
+
 /// Writes the service definition for `exe` and creates group `aule`, as
 /// `packaging/install.sh` does. Doesn't start the service.
 pub fn install(exe: &Path) -> std::io::Result<()> {
@@ -647,5 +750,52 @@ mod tests {
                 "{why}"
             );
         }
+    }
+    #[test]
+    fn a_copy_replaces_what_was_there_and_matches_its_source() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        std::fs::write(&from, vec![7u8; 200_000]).unwrap();
+        // A folder that doesn't exist yet, and a link where the copy goes.
+        let dest = dir.path().join("new/bin/aule");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, "old").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &dest).unwrap();
+
+        copy_binary(&mut std::fs::File::open(&from).unwrap(), &dest, false).unwrap();
+
+        let meta = std::fs::symlink_metadata(&dest).unwrap();
+        assert!(meta.is_file(), "the link is replaced, not followed");
+        assert_eq!(meta.permissions().mode() & 0o7777, 0o755);
+        assert_eq!(std::fs::read(&dest).unwrap(), std::fs::read(&from).unwrap());
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "old");
+        let left: Vec<_> = std::fs::read_dir(dest.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["aule"], "no temporary file is left");
+    }
+
+    #[test]
+    fn a_copy_makes_its_folder_and_a_failed_one_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        std::fs::write(&from, "aule").unwrap();
+        let dest = dir.path().join("made/bin/aule");
+        copy_binary(&mut std::fs::File::open(&from).unwrap(), &dest, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "aule");
+
+        // A folder where the copy should go: the rename fails.
+        let blocked = dir.path().join("blocked/aule");
+        std::fs::create_dir_all(blocked.join("in-the-way")).unwrap();
+        let err = copy_binary(&mut std::fs::File::open(&from).unwrap(), &blocked, false);
+        assert!(err.is_err());
+        let left: Vec<_> = std::fs::read_dir(blocked.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["aule"], "the temporary file is removed");
     }
 }

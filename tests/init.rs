@@ -79,6 +79,11 @@ struct FakeHost {
     /// Why the binary isn't root-only, if it isn't.
     binary_warning: Option<String>,
     installed: RefCell<Vec<PathBuf>>,
+    /// The root-owned copy is already this binary.
+    copy_is_current: bool,
+    /// Installing the copy fails with this.
+    copy_fails: Option<String>,
+    copies: RefCell<u32>,
     env: FakeEnv,
 }
 
@@ -92,6 +97,9 @@ impl FakeHost {
             started: RefCell::default(),
             binary_warning: None,
             installed: RefCell::default(),
+            copy_is_current: false,
+            copy_fails: None,
+            copies: RefCell::default(),
             env: FakeEnv::default(),
         }
     }
@@ -198,6 +206,16 @@ impl Host for FakeHost {
     fn install_service(&self, exe: &Path) -> std::io::Result<()> {
         self.installed.borrow_mut().push(exe.to_path_buf());
         Ok(())
+    }
+    fn copy_is_current(&self) -> bool {
+        self.copy_is_current
+    }
+    fn install_copy(&self) -> std::io::Result<PathBuf> {
+        if let Some(e) = &self.copy_fails {
+            return Err(std::io::Error::other(e.clone()));
+        }
+        *self.copies.borrow_mut() += 1;
+        Ok(PathBuf::from("/usr/local/bin/aule"))
     }
     fn start_service(&self, restart: bool) -> std::io::Result<()> {
         self.started.borrow_mut().push(restart);
@@ -787,32 +805,71 @@ async fn a_failed_service_check_is_shown_even_when_no_service_file_is_found() {
     assert!(host.installed.borrow().is_empty(), "{log}");
 }
 
-#[tokio::test]
-async fn a_binary_others_can_change_is_not_installed_without_a_yes() {
-    let gh = github().await;
-    let dir = tempfile::tempdir().unwrap();
-    let cfg = dir.path().join("aule.toml");
-    let host = FakeHost {
+/// `happy`, with an answer to the offer of a root-owned copy first.
+fn with_copy_answer<'a>(copy: &'a str, last: &'a str) -> Vec<&'a str> {
+    let mut v = vec![copy];
+    v.extend(happy(last));
+    v
+}
+
+fn homebrew_host() -> FakeHost {
+    FakeHost {
         service: Service::NotInstalled,
         binary_warning: Some("/opt/homebrew/bin belongs to someone".into()),
         ..FakeHost::new()
-    };
-    let mut s = Script::new(&happy("<default>"));
+    }
+}
+
+#[tokio::test]
+async fn a_binary_others_can_change_gets_a_root_owned_copy_for_the_service() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("aule.toml");
+    let host = homebrew_host();
+    // Every default: yes to the copy, yes to installing the service.
+    let mut s = Script::new(&with_copy_answer("<default>", "<default>"));
     init::run(&mut s, &host, &cfg, Some(&gh.uri()))
         .await
         .unwrap();
     let log = s.text();
     assert!(
-        log.contains("⚠ /opt/homebrew/bin belongs to someone"),
+        log.contains("/opt/homebrew/bin belongs to someone, so they could change"),
         "{log}"
     );
-    assert!(host.installed.borrow().is_empty(), "{log}");
-    assert!(host.started.borrow().is_empty(), "{log}");
-    assert!(log.contains("Not installed."), "{log}");
+    assert!(
+        log.contains("  • install a copy of this aulë at /usr/local/bin/aule"),
+        "the summary lists it: {log}"
+    );
+    assert_eq!(*host.copies.borrow(), 1, "{log}");
+    // The copy is asked about first and made only after the summary.
+    let at = |needle: &str| {
+        log.find(needle)
+            .unwrap_or_else(|| panic!("{needle}: {log}"))
+    };
+    assert!(at("? Install a copy") < at("Summary"), "{log}");
+    assert!(
+        at("? Apply these changes?") < at("✓ installed a copy"),
+        "{log}"
+    );
+    // The service runs the copy, with no warning about the binary.
+    assert_eq!(
+        *host.installed.borrow(),
+        [PathBuf::from("/usr/local/bin/aule")],
+        "{log}"
+    );
+    assert_eq!(*host.started.borrow(), [false], "{log}");
+    assert!(!log.contains('⚠'), "{log}");
+}
 
-    // The same with a yes: installed anyway.
+#[tokio::test]
+async fn a_copy_that_is_already_there_is_used_without_asking() {
+    let gh = github().await;
     let dir = tempfile::tempdir().unwrap();
-    let mut s = Script::new(&happy("y"));
+    let host = FakeHost {
+        copy_is_current: true,
+        ..homebrew_host()
+    };
+    let mut s = Script::new(&happy("<default>"));
     init::run(
         &mut s,
         &host,
@@ -821,7 +878,113 @@ async fn a_binary_others_can_change_is_not_installed_without_a_yes() {
     )
     .await
     .unwrap();
-    assert_eq!(host.installed.borrow().len(), 1, "{}", s.text());
+    let log = s.text();
+    assert!(log.contains("✓ /usr/local/bin/aule is a copy"), "{log}");
+    assert!(!log.contains("Install a copy"), "{log}");
+    assert!(!log.contains("• install a copy"), "{log}");
+    assert_eq!(*host.copies.borrow(), 0, "{log}");
+    assert_eq!(
+        *host.installed.borrow(),
+        [PathBuf::from("/usr/local/bin/aule")],
+        "{log}"
+    );
+}
+
+#[tokio::test]
+async fn a_binary_only_root_can_change_is_not_copied() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let host = FakeHost {
+        service: Service::NotInstalled,
+        ..FakeHost::new()
+    };
+    let mut s = Script::new(&happy("<default>"));
+    init::run(
+        &mut s,
+        &host,
+        &dir.path().join("aule.toml"),
+        Some(&gh.uri()),
+    )
+    .await
+    .unwrap();
+    let log = s.text();
+    assert!(!log.contains("a copy"), "{log}");
+    assert_eq!(*host.copies.borrow(), 0, "{log}");
+}
+
+#[tokio::test]
+async fn the_copy_is_not_made_when_the_summary_is_declined_and_a_failed_one_stops_init() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("aule.toml");
+    let host = homebrew_host();
+    let mut answers = with_copy_answer("y", "");
+    answers.pop();
+    *answers.last_mut().unwrap() = "n"; // "Apply these changes?"
+    let mut s = Script::new(&answers);
+    let err = init::run(&mut s, &host, &cfg, Some(&gh.uri()))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Cancelled), "{err}");
+    assert_eq!(*host.copies.borrow(), 0, "{}", s.text());
+
+    // The copy fails: nothing else is written, and aulë isn't started.
+    let host = FakeHost {
+        copy_fails: Some("no room".into()),
+        ..homebrew_host()
+    };
+    let mut answers = with_copy_answer("y", "");
+    answers.pop();
+    let mut s = Script::new(&answers);
+    let err = init::run(&mut s, &host, &cfg, Some(&gh.uri()))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no room"), "{err}");
+    assert!(!cfg.exists(), "{}", s.text());
+    assert!(!dir.path().join("secrets").exists(), "{}", s.text());
+    assert!(host.created.borrow().is_empty());
+    assert!(host.installed.borrow().is_empty());
+    assert!(host.started.borrow().is_empty());
+}
+
+#[tokio::test]
+async fn without_the_copy_a_binary_others_can_change_is_not_installed_without_a_yes() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("aule.toml");
+    let host = homebrew_host();
+    let mut s = Script::new(&with_copy_answer("n", "<default>"));
+    init::run(&mut s, &host, &cfg, Some(&gh.uri()))
+        .await
+        .unwrap();
+    let log = s.text();
+    assert!(
+        log.contains("⚠ /opt/homebrew/bin belongs to someone"),
+        "{log}"
+    );
+    assert_eq!(*host.copies.borrow(), 0, "{log}");
+    assert!(!log.contains("• install a copy"), "{log}");
+    assert!(host.installed.borrow().is_empty(), "{log}");
+    assert!(host.started.borrow().is_empty(), "{log}");
+    assert!(log.contains("Not installed."), "{log}");
+
+    // The same with a yes: installed anyway, for the binary as it is.
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Script::new(&with_copy_answer("n", "y"));
+    init::run(
+        &mut s,
+        &host,
+        &dir.path().join("aule.toml"),
+        Some(&gh.uri()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *host.installed.borrow(),
+        [PathBuf::from("/opt/homebrew/opt/aule/bin/aule")],
+        "{}",
+        s.text()
+    );
 }
 
 #[tokio::test]
