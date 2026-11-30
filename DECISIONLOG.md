@@ -10,6 +10,38 @@ same pull request that makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-11-30: choices made while building `aule init`'s host steps
+
+Each came up in review of the pull requests that built SPEC §6 (#20 to #26).
+
+- **A service binary others can change is a failed check.** doctor fails
+  it, so init won't start or restart aulë on it. Why: whoever can change
+  that file runs as root at the next start. Cost: on an Intel Mac with
+  Homebrew, `/usr/local/bin` belongs to the admin, so init can't make its
+  copy there and the admin has to install aulë somewhere root-only by hand.
+- **init edits a service definition in place, or not at all.** It changes
+  only the program path, keeps a backup next to the config, and refuses a
+  definition it can't read that way. Why: writing the shipped definition
+  over an admin's own would drop their settings. It moves only a service
+  that runs a file named `aule` by its full path.
+- **A reused token is copied, not shared.** A second pool for the same
+  organization gets its own token file. Why: pools stay independent, and a
+  pool can be removed without breaking another. Cost: rotating the token
+  means replacing each copy.
+- **The LFS filter is set only for the git on the default PATH.** Why: that
+  is the git a pool made by init uses. A pool whose `path_prepend` leads to
+  another git gets doctor's by-hand advice.
+- **A child run as the sudo user has no supplementary groups.** Setting them
+  needs `unsafe` code, which the crate forbids. Cost: an admin who can write
+  Homebrew's prefix only through the `admin` group can't have init set the
+  LFS filter there; init says so and carries on.
+- **On macOS init never runs `/usr/bin/git` as root without looking behind
+  it.** It is a shim for the git of the selected Xcode, and an Xcode can
+  belong to the admin.
+- **doctor reads which developer tools are selected; it doesn't ask.**
+  `xcode-select -p` and the stubs can open an install dialog on a Mac that
+  has none.
+
 ## 2026-11-30: `aule init` is the one host setup command
 
 - **Decision:** the single setup command Ray asked for (one command that does
