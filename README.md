@@ -4,6 +4,23 @@ Keeps a fixed number of GitHub Actions self-hosted runners ready on machines you
 
 Status: **v0.1.0**, on Linux and macOS. The design and roadmap are in [SPEC.md](SPEC.md).
 
+## Why aulë
+
+The usual ways to run self-hosted runners at scale are container-based: [actions-runner-controller](https://github.com/actions/actions-runner-controller) (ARC), which runs each job in a Kubernetes pod, or a runner per Docker container. aulë runs the official runner straight on the machine instead. It fits better when:
+
+- **You have machines, not a cluster.** ARC needs Kubernetes and a controller to keep running. aulë is one binary under systemd or launchd on each machine, with one TOML file.
+- **You need macOS.** macOS can't be a container or a Kubernetes node, so container-based setups can't run macOS jobs at all. aulë runs on macOS with launchd, the same as on Linux.
+- **Jobs need the real host.** eBPF and other kernel work, Docker builds, Xcode and simulators, GPUs. In a pod these need privileged containers or Docker-in-Docker, which give up most of the isolation containers are for. Under aulë they use the host's tools directly.
+- **Caches should stay on local disk.** aulë keeps the caches you declare per slot between jobs, such as the tool cache and Cargo build output, so a big toolchain is downloaded once per slot and Rust builds stay incremental. A pod starts cold unless you add persistent volumes or a cache service.
+- **You want hosted-runner hygiene without the hosted bill.** Each runner is single-use and registered just-in-time for one job. Its workspace is wiped before every job, so nothing leaks from one job into the next. Jobs run as a dedicated unprivileged user with an allowlisted environment, and never see the GitHub token. macOS minutes on GitHub-hosted runners cost many times Linux minutes; a Mac you own costs nothing per minute.
+
+A container-based setup is the better choice when:
+
+- **You run untrusted code**, such as pull requests from forks of a public repository. Jobs in one aulë pool share the host and that pool's caches, so a hostile job could tamper with what later jobs use. A container gives each job its own filesystem and processes; for untrusted code, a VM per job is safer still. Per-job isolation is a candidate for a later aulë (SPEC.md §13).
+- **You need elastic scale**, across many nodes or down to zero. aulë keeps a fixed number of slots on each machine.
+- **The environment must be reproducible from an image.** With aulë, jobs get whatever is installed on the host. `aule doctor` checks that the pool's `require_tools` are there, not their versions.
+- **You already run Kubernetes** and want runners managed like everything else there.
+
 ## Install
 
 With Homebrew, on macOS or Linux:
