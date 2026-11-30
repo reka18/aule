@@ -98,6 +98,10 @@ pub trait Host {
     fn copy_is_current(&self) -> bool;
     /// Why a copy there would be no safer (its folder isn't root's alone).
     fn copy_blocked(&self) -> Option<String>;
+    /// The Git LFS filter for the git that jobs find on the default PATH.
+    fn lfs_state(&self) -> crate::lfs::State;
+    /// Sets that filter in git's system config.
+    fn set_lfs_filter(&self, fix: &crate::lfs::Fix) -> std::io::Result<()>;
     /// Whether the service manager still holds an older definition than
     /// the one on disk (launchd, after a change that wasn't reloaded).
     fn definition_not_loaded(&self) -> bool;
@@ -172,6 +176,12 @@ impl Host for System {
     fn copy_blocked(&self) -> Option<String> {
         crate::service::copy_blocked()
     }
+    fn lfs_state(&self) -> crate::lfs::State {
+        crate::lfs::state()
+    }
+    fn set_lfs_filter(&self, fix: &crate::lfs::Fix) -> std::io::Result<()> {
+        crate::lfs::set(fix)
+    }
     fn definition_not_loaded(&self) -> bool {
         crate::service::definition_not_loaded()
     }
@@ -232,6 +242,8 @@ pub struct PoolAnswers {
     pub user: String,
     pub create_user: bool,
     pub docker: bool,
+    /// Jobs use Git LFS: `git-lfs` is a required tool.
+    pub lfs: bool,
     pub toolcache: bool,
     pub cargo_cache: bool,
 }
@@ -277,7 +289,7 @@ pub async fn run_with_token(
             0,
         )?;
         if choice == 1 {
-            return repair_host(prompt, host, config_path).await;
+            return repair_host(prompt, host, config_path, existing.lfs).await;
         }
     }
     prompt.say("aulë setup: adds a pool of self-hosted GitHub Actions runners to this machine.");
@@ -287,8 +299,11 @@ pub async fn run_with_token(
         .or(existing.api_url.clone())
         .unwrap_or_else(|| "https://api.github.com".into());
 
-    let fixes = ask_fixes(prompt, host)?;
+    let mut fixes = ask_fixes(prompt, host)?;
     let (a, token) = ask_all(prompt, host, &existing, &api, token).await?;
+    if a.lfs {
+        fixes.look_at_lfs(prompt, host, false)?;
+    }
     let plan = Plan {
         a: &a,
         token: &token,
@@ -317,19 +332,24 @@ pub async fn repair(
         ));
     }
     prompt.say(&existing.pool_list(config_path));
-    repair_host(prompt, host, config_path).await
+    repair_host(prompt, host, config_path, existing.lfs).await
 }
 
-/// The repair itself, for a host that has pools.
+/// The repair itself, for a host that has pools. `existing_lfs`: one of
+/// them requires `git-lfs`.
 async fn repair_host(
     prompt: &mut dyn Prompt,
     host: &dyn Host,
     config_path: &Path,
+    existing_lfs: bool,
 ) -> Result<Done, Error> {
     prompt.say("aulë repair: checks this host's setup and fixes what it can.");
     prompt.say("Nothing is changed until you confirm.\n");
 
-    let fixes = ask_fixes(prompt, host)?;
+    let mut fixes = ask_fixes(prompt, host)?;
+    if existing_lfs {
+        fixes.look_at_lfs(prompt, host, true)?;
+    }
     let changed = fixes.any();
     if changed {
         prompt.say("Summary");
@@ -343,7 +363,7 @@ async fn repair_host(
     } else if !fixes.left_alone && fixes.binary == Binary::AsIs {
         prompt.say("✓ only root can change this aulë");
     }
-    let left_alone = fixes.left_alone;
+    let left_alone = fixes.left_alone || fixes.lfs_failed.get();
     let copy = fixes.copy(host);
     // A definition changed by an earlier run that wasn't reloaded counts,
     // as does a copy from an earlier run that aulë wasn't restarted for.
@@ -353,7 +373,7 @@ async fn repair_host(
             "Restart aulë on its new definition? Running jobs finish first, and init waits \
              for them.",
         )
-    } else if changed {
+    } else if fixes.binary == Binary::Copy {
         Restart::Offer("Restart aulë to run the new copy? Running jobs finish first.")
     } else if host.service() == Service::Active && host.runs_old_binary() {
         Restart::Offer(
@@ -387,7 +407,7 @@ async fn repair_host(
     } else if !checked.binary_warned && !left_alone {
         "\nDone. Nothing needed changing."
     } else {
-        "\nDone. Nothing was changed; see the service binary check above."
+        "\nDone. Nothing was changed; see the warnings above."
     });
     Ok(Done {
         pool: String::new(),
@@ -415,6 +435,10 @@ struct Fixes {
     binary: Binary,
     /// Point the installed service from the first binary to the second.
     repoint: Option<(PathBuf, PathBuf)>,
+    /// Set the Git LFS filter in git's system config.
+    lfs: Option<crate::lfs::Fix>,
+    /// Setting it failed; init carried on, and doctor reports it.
+    lfs_failed: std::cell::Cell<bool>,
     /// Something was found that init won't fix: a fix was declined or
     /// can't be offered.
     left_alone: bool,
@@ -422,7 +446,47 @@ struct Fixes {
 
 impl Fixes {
     fn any(&self) -> bool {
-        self.binary == Binary::Copy || self.repoint.is_some()
+        self.binary == Binary::Copy || self.repoint.is_some() || self.lfs.is_some()
+    }
+    /// Step 4, for pools whose jobs use Git LFS: plans setting the filter
+    /// if git's system config lacks it. `say_ok`: say so when it is there.
+    fn look_at_lfs(
+        &mut self,
+        prompt: &mut dyn Prompt,
+        host: &dyn Host,
+        say_ok: bool,
+    ) -> Result<(), Error> {
+        use crate::lfs::State;
+        match host.lfs_state() {
+            State::Set => {
+                if say_ok {
+                    prompt.say("✓ git's system config has the Git LFS filter");
+                }
+            }
+            State::Missing(fix) => self.lfs = Some(fix),
+            State::NoGitLfs => {
+                prompt.say(&format!(
+                    "git-lfs isn't on the default PATH, and a pool's jobs need it. Install \
+                     it (brew install git-lfs, or sudo apt install git-lfs), then run: sudo \
+                     {} init --repair",
+                    doctor::sh_quote(&host.service_binary()?.0)
+                ));
+                self.left_alone = true;
+            }
+            State::NoGit => {
+                prompt.say("git isn't on the default PATH, so the Git LFS filter can't be set.");
+                self.left_alone = true;
+            }
+            State::CantSet(why) => {
+                prompt.say(&format!(
+                    "The Git LFS filter can't be checked or set from here: {why}. If \
+                     doctor's check below fails, set it as a user who can write that git's \
+                     system config with: git lfs install --system"
+                ));
+                self.left_alone = true;
+            }
+        }
+        Ok(())
     }
     /// The root-owned copy, when the service should run it.
     fn copy(&self, host: &dyn Host) -> Option<PathBuf> {
@@ -443,6 +507,13 @@ impl Fixes {
                 to.display(),
                 from.display(),
                 backup_dir(config_path).display()
+            ));
+        }
+        if let Some(fix) = &self.lfs {
+            lines.push(format!(
+                "  • set the Git LFS filter in the system config of {} (git config --system, run as {})",
+                fix.git.display(),
+                fix.as_user.as_deref().unwrap_or("root")
             ));
         }
         lines
@@ -470,6 +541,20 @@ impl Fixes {
                     k.display()
                 ))
             ));
+        }
+        // A failure here doesn't stop the rest: the pool is still written,
+        // and doctor's filter check keeps aulë from starting on it.
+        if let Some(fix) = &self.lfs {
+            match host.set_lfs_filter(fix) {
+                Ok(()) => prompt.say("✓ set the Git LFS filter in git's system config"),
+                Err(e) => {
+                    prompt.say(&format!(
+                        "✗ couldn't set the Git LFS filter: {e}. Set it as a user who can \
+                         write that git's system config with: git lfs install --system"
+                    ));
+                    self.lfs_failed.set(true);
+                }
+            }
         }
         Ok(())
     }
@@ -558,6 +643,8 @@ fn ask_fixes(prompt: &mut dyn Prompt, host: &dyn Host) -> Result<Fixes, Error> {
     let mut fixes = Fixes {
         binary: Binary::AsIs,
         repoint: None,
+        lfs: None,
+        lfs_failed: std::cell::Cell::new(false),
         left_alone: false,
     };
     let Some(why) = why else {
@@ -682,6 +769,7 @@ async fn ask_all(
             "Do this pool's jobs use Docker? (gives jobs root-equivalent access to this machine)",
             false,
         )?;
+    let lfs = prompt.confirm("Do this pool's jobs use Git LFS?", existing.lfs)?;
     let toolcache = prompt.confirm(
         "Keep a tool cache per slot (downloads from setup-node, setup-java, …)?",
         true,
@@ -698,6 +786,7 @@ async fn ask_all(
         user,
         create_user,
         docker,
+        lfs,
         toolcache,
         cargo_cache,
     };
@@ -936,6 +1025,8 @@ struct Existing {
     template: bool,
     text: String,
     pools: Vec<(String, u32)>,
+    /// A pool requires `git-lfs`.
+    lfs: bool,
     api_url: Option<String>,
 }
 
@@ -949,6 +1040,7 @@ impl Existing {
                     template: false,
                     text: String::new(),
                     pools: vec![],
+                    lfs: false,
                     api_url: None,
                 });
             }
@@ -969,11 +1061,17 @@ impl Existing {
                 .collect()
         };
         let api_url = (cfg.api_url != "https://api.github.com").then(|| cfg.api_url.clone());
+        let lfs = !template
+            && cfg
+                .pools
+                .values()
+                .any(|p| p.require_tools.iter().any(|t| t == "git-lfs"));
         Ok(Existing {
             file_exists: true,
             template,
             text,
             pools,
+            lfs,
             api_url,
         })
     }
@@ -1413,6 +1511,9 @@ fn insert_pool(doc: &mut toml_edit::DocumentMut, a: &PoolAnswers, token_file: &P
     if a.docker {
         tools.push("docker");
     }
+    if a.lfs {
+        tools.push("git-lfs");
+    }
     t.insert("require_tools", value(tools));
     let mut caches = Array::new();
     for (name, env) in [
@@ -1584,6 +1685,7 @@ mod tests {
             user: "aule-audit".into(),
             create_user: true,
             docker: true,
+            lfs: false,
             toolcache: true,
             cargo_cache: false,
         };

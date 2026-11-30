@@ -773,13 +773,32 @@ fn lfs_filter_check(
     }
 
     Some(if problems.is_empty() {
+        // init sets it for pools that require git-lfs, in the system config
+        // of the git on the default PATH: its fix only for that case.
+        let default = crate::config::DEFAULT_PATH;
+        let init_sets_it = required
+            && env.find_tool("git", default).as_ref() == Some(&git)
+            && env.find_tool("git-lfs", default).is_some()
+            && !slot_env.contains_key("GIT_CONFIG_SYSTEM")
+            && !slot_env.contains_key("GIT_CONFIG_NOSYSTEM");
+        let by_hand = if env.not_root_only(&git).is_none() {
+            "sudo git lfs install --system"
+        } else {
+            "git lfs install --system, as the user who owns that git"
+        };
+        let fix = match env.current_exe() {
+            Ok(exe) if init_sets_it => format!(
+                "`sudo {} init --repair` sets it for every user, or by hand: {by_hand}",
+                sh_quote(&exe)
+            ),
+            _ => format!("set it for every user with: {by_hand}"),
+        };
         check(
             if required { Status::Fail } else { Status::Warn },
             what,
             format!(
                 "{user}'s git has no LFS filter, so `git lfs pull` leaves pointer files \
-                 in place of LFS files; set it for every user with: \
-                 sudo git lfs install --system"
+                 in place of LFS files; {fix}"
             ),
         )
     } else {
