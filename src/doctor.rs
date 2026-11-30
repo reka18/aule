@@ -31,7 +31,32 @@ impl fmt::Display for Check {
             Status::Warn => "!",
             Status::Fail => "✗",
         };
-        write!(f, "{mark} {}: {}", self.what, self.detail)
+        write!(
+            f,
+            "{mark} {}: {}",
+            printable(&self.what),
+            printable(&self.detail)
+        )
+    }
+}
+
+/// `s` with control characters escaped (`\u{1b}`, `\r`, …). Some details
+/// quote files a job can write, and doctor prints to an admin's terminal:
+/// raw escape sequences could rewrite what it shows.
+fn printable(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.chars().any(char::is_control) {
+        s.chars()
+            .map(|c| {
+                if c.is_control() {
+                    c.escape_debug().to_string()
+                } else {
+                    c.to_string()
+                }
+            })
+            .collect::<String>()
+            .into()
+    } else {
+        s.into()
     }
 }
 
@@ -448,17 +473,16 @@ fn lfs_filter_check(
     // The job user's own config: ~/.gitconfig and $XDG_CONFIG_HOME/git/config.
     let mut problems = Vec::new();
     if let Some(home) = slot_env.get("HOME") {
-        let xdg = slot_env
-            .get("XDG_CONFIG_HOME")
-            .map_or_else(|| Path::new(home).join(".config"), PathBuf::from);
-        for file in [
-            Path::new(home).join(".gitconfig"),
-            xdg.join("git").join("config"),
-        ] {
-            match read_config_file(&file) {
+        let home = Path::new(home);
+        let xdg = slot_env.get("XDG_CONFIG_HOME").map_or_else(
+            || (home, ".config/git/config"),
+            |x| (Path::new(x), "git/config"),
+        );
+        for (base, rel) in [(home, ".gitconfig"), xdg] {
+            match read_config_file(base, rel) {
                 Ok(Some(text)) => {
                     if let Some(v) = lfs_process_in(&text) {
-                        return pass(format!("file:{} {v}", file.display()));
+                        return pass(format!("file:{} {v}", base.join(rel).display()));
                     }
                 }
                 Ok(None) => {}
@@ -471,7 +495,7 @@ fn lfs_filter_check(
     // couldn't have replaced, run from the path that was checked.
     let jobs_differ = run_as.is_some_and(|(uid, _)| uid != nix::unistd::geteuid().as_raw());
     let checked = match run_as {
-        Some((uid, gid)) if jobs_differ => job_can_replace(&git, uid, gid),
+        Some((uid, gid)) if jobs_differ => resolve_unreplaceable(&git, uid, gid),
         _ => {
             std::fs::canonicalize(&git).map_err(|e| format!("can't resolve {}: {e}", git.display()))
         }
@@ -530,19 +554,44 @@ fn lfs_process_in(text: &str) -> Option<String> {
     None
 }
 
-/// A git config file of the job user's, read without letting it block:
-/// opened non-blocking (a FIFO can't hold doctor), only a regular file is
-/// read, and at most 1 MiB of it. `Ok(None)` when there's no such file.
-fn read_config_file(path: &Path) -> Result<Option<String>, String> {
+/// A git config file of the job user's, `rel` under `base`, read as root
+/// without letting the job choose what root opens: no link on the way from
+/// `base` (folders are
+/// checked first, and the file is opened with `O_NOFOLLOW`), only a
+/// regular file, opened non-blocking so a FIFO can't hold doctor, and at
+/// most 1 MiB of it. `Ok(None)` when there's no such file.
+fn read_config_file(base: &Path, rel: &str) -> Result<Option<String>, String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
+    let path = base.join(rel);
+    let rel = Path::new(rel);
+    let mut dir = base.to_path_buf();
+    if let Some(parent) = rel.parent() {
+        for c in parent.components() {
+            dir.push(c);
+            match std::fs::symlink_metadata(&dir) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(format!("{} is a link; not followed", dir.display()));
+                }
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => return Ok(None),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(format!("{}: {e}", dir.display())),
+            }
+        }
+    }
+    let flags = nix::fcntl::OFlag::O_NONBLOCK | nix::fcntl::OFlag::O_NOFOLLOW;
     let file = match std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
-        .open(path)
+        .custom_flags(flags.bits())
+        .open(&path)
     {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // O_NOFOLLOW on a link: ELOOP on Linux and macOS.
+        Err(e) if e.raw_os_error() == Some(nix::libc::ELOOP) => {
+            return Err(format!("{} is a link; not followed", path.display()));
+        }
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     let meta = file
@@ -557,6 +606,9 @@ fn read_config_file(path: &Path) -> Result<Option<String>, String> {
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(Some(text))
 }
+
+/// A home folder that doesn't exist, for the git doctor runs.
+const NO_HOME: &str = "/nonexistent/aule-doctor";
 
 /// How long `git config` may take before doctor gives up on it.
 const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -581,8 +633,11 @@ fn git_config_within(
     cmd.args(["config", "--show-origin", "--get", key])
         .env_clear()
         .envs(env)
-        // The job user's own config is read as a file instead (above).
+        // The job user's own config is read as a file instead (above). git
+        // before 2.32 ignores GIT_CONFIG_GLOBAL, so give it no home either.
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("HOME", NO_HOME)
+        .env("XDG_CONFIG_HOME", NO_HOME)
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -638,8 +693,7 @@ fn git_config_within(
 /// link on the way to it or a folder above any of them, or can write to one
 /// through a group it's in or as anyone (a sticky folder excepted). Fails
 /// closed: anything it can't resolve or look at is an error.
-fn job_can_replace(path: &Path, uid: u32, gid: u32) -> Result<PathBuf, String> {
-    use std::os::unix::fs::MetadataExt;
+fn resolve_unreplaceable(path: &Path, uid: u32, gid: u32) -> Result<PathBuf, String> {
     let name = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
         .ok()
         .flatten();
@@ -653,6 +707,16 @@ fn job_can_replace(path: &Path, uid: u32, gid: u32) -> Result<PathBuf, String> {
                         .is_some_and(|grp| grp.mem.contains(&u.name))
             })
     };
+    resolve_unreplaceable_by(path, uid, &in_group)
+}
+
+/// [`resolve_unreplaceable`] with the job user's group membership given.
+fn resolve_unreplaceable_by(
+    path: &Path,
+    uid: u32,
+    in_group: &dyn Fn(u32) -> bool,
+) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
     let unsafe_entry = |p: &Path| -> Option<String> {
         let m = match std::fs::symlink_metadata(p) {
             Ok(m) => m,
@@ -696,11 +760,9 @@ fn job_can_replace(path: &Path, uid: u32, gid: u32) -> Result<PathBuf, String> {
             }
         }
         let Ok(target) = std::fs::read_link(&hop) else {
-            let real = real_parent.join(hop.file_name().unwrap_or_default());
-            if let Some(why) = unsafe_entry(&real) {
-                return Err(why);
-            }
-            return Ok(real);
+            // Not a link: the file itself was checked as the first of
+            // `hop.ancestors()`.
+            return Ok(real_parent.join(hop.file_name().unwrap_or_default()));
         };
         hop = real_parent.join(target);
     }
@@ -785,10 +847,12 @@ mod tests {
         );
     }
 
-    /// Every tool installed; `system` is what `git config` reports.
+    /// Every tool installed, git at `git`; `system` is what `git config`
+    /// reports, and it panics if asked when `system` is `None`.
     struct LfsEnv {
-        system: Result<Option<String>, String>,
+        system: Option<Result<Option<String>, String>>,
         lfs_installed: bool,
+        git: PathBuf,
     }
 
     impl Env for LfsEnv {
@@ -796,8 +860,7 @@ mod tests {
             &SystemUsers
         }
         fn find_tool(&self, tool: &str, _path: &str) -> Option<PathBuf> {
-            // A real file, so it can be resolved.
-            (tool != "git-lfs" || self.lfs_installed).then(|| PathBuf::from("/bin/sh"))
+            (tool != "git-lfs" || self.lfs_installed).then(|| self.git.clone())
         }
         fn git_config(
             &self,
@@ -806,7 +869,7 @@ mod tests {
             key: &str,
         ) -> Result<Option<String>, String> {
             assert_eq!(key, LFS_KEY);
-            self.system.clone()
+            self.system.clone().expect("git must not run here")
         }
     }
 
@@ -817,14 +880,77 @@ mod tests {
         required: bool,
     ) -> Option<Check> {
         let env = LfsEnv {
-            system: system.map(|f| f.map(str::to_owned)).map_err(str::to_owned),
+            system: Some(system.map(|f| f.map(str::to_owned)).map_err(str::to_owned)),
             lfs_installed,
+            // A real file, so it can be resolved.
+            git: PathBuf::from("/bin/sh"),
         };
         let mut slot_env = BTreeMap::new();
         if let Some(h) = home {
             slot_env.insert("HOME".to_owned(), h.display().to_string());
         }
         lfs_filter_check("p", "aule-p", &slot_env, None, required, &env)
+    }
+
+    #[test]
+    fn doctor_prints_no_raw_control_characters() {
+        let c = check(
+            Status::Pass,
+            "p",
+            "git-lfs filter-process\u{1b}[1A\u{1b}[2K\r\u{7}",
+        );
+        let shown = c.to_string();
+        assert!(!shown.chars().any(char::is_control), "{shown:?}");
+        assert!(shown.contains("\\u{1b}[1A"), "{shown}");
+        assert_eq!(printable("plain ✓ text"), "plain ✓ text");
+    }
+
+    #[test]
+    fn links_in_the_job_user_s_config_paths_aren_t_followed() {
+        let home = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::write(elsewhere.path().join("cfg"), LFS_SECTION).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path().join("cfg"), home.path().join(".gitconfig"))
+            .unwrap();
+        let c = lfs_in(Some(home.path()), Ok(None), true, true).unwrap();
+        assert_eq!(c.status, Status::Warn, "{c}");
+        assert!(c.detail.contains("is a link; not followed"), "{c}");
+        // A linked folder on the way, too.
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(elsewhere.path().join("git")).unwrap();
+        std::fs::write(elsewhere.path().join("git/config"), LFS_SECTION).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), home.path().join(".config")).unwrap();
+        let c = lfs_in(Some(home.path()), Ok(None), true, true).unwrap();
+        assert_eq!(c.status, Status::Warn, "{c}");
+        assert!(c.detail.contains(".config is a link"), "{c}");
+    }
+
+    #[test]
+    fn a_root_doctor_won_t_run_a_git_the_job_user_could_replace() {
+        use std::os::unix::fs::PermissionsExt;
+        let open = tempfile::tempdir().unwrap();
+        let git = script(open.path(), "git", "exit 0\n");
+        std::fs::set_permissions(open.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let other = (4_000_000_321, 4_000_000_321);
+        let env = LfsEnv {
+            system: None,
+            lfs_installed: true,
+            git: git.clone(),
+        };
+        let c = lfs_filter_check("p", "aule-p", &BTreeMap::new(), Some(other), true, &env).unwrap();
+        assert_eq!(c.status, Status::Warn, "{c}");
+        assert!(c.detail.contains("anyone can write"), "{c}");
+        // Once it's safe, git runs, from the resolved path.
+        std::fs::set_permissions(open.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = LfsEnv {
+            system: Some(Ok(Some(
+                "file:/etc/gitconfig git-lfs filter-process".into(),
+            ))),
+            lfs_installed: true,
+            git,
+        };
+        let c = lfs_filter_check("p", "aule-p", &BTreeMap::new(), Some(other), true, &env).unwrap();
+        assert_eq!(c.status, Status::Pass, "{c}");
     }
 
     const LFS_SECTION: &str =
@@ -1051,27 +1177,41 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let git = script(dir.path(), "git", "exit 0\n");
         // We own it: as the job user, we could replace it.
-        let why = job_can_replace(&git, me, my_gid).unwrap_err();
+        let why = resolve_unreplaceable(&git, me, my_gid).unwrap_err();
         assert!(why.contains("owns"), "{why}");
         // Seen as another user with no group in common, it's fine, and the
         // resolved path comes back.
         let other = 4_000_000_000u32.wrapping_add(me % 1000);
         let other_gid = 4_000_000_000u32.wrapping_add(my_gid % 1000);
-        let real = job_can_replace(&git, other, other_gid).unwrap();
+        let real = resolve_unreplaceable(&git, other, other_gid).unwrap();
         assert_eq!(real, std::fs::canonicalize(&git).unwrap());
         // A folder anyone can write to, and one the job user's group can.
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
-        let why = job_can_replace(&git, other, other_gid).unwrap_err();
+        let why = resolve_unreplaceable(&git, other, other_gid).unwrap_err();
         assert!(why.contains("anyone can write"), "{why}");
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
         let group = std::os::unix::fs::MetadataExt::gid(&std::fs::metadata(dir.path()).unwrap());
-        let why = job_can_replace(&git, other, group).unwrap_err();
+        let why = resolve_unreplaceable(&git, other, group).unwrap_err();
         assert!(why.contains("group"), "{why}");
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         // The system's own git is fine.
         if let Some(sys) = find_in_path("git", "/usr/bin") {
-            assert!(job_can_replace(&sys, other, other_gid).is_ok());
+            assert!(resolve_unreplaceable(&sys, other, other_gid).is_ok());
         }
+    }
+
+    #[test]
+    fn a_group_the_job_user_is_a_member_of_counts() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let git = script(dir.path(), "git", "exit 0\n");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
+        let group = std::os::unix::fs::MetadataExt::gid(&std::fs::metadata(dir.path()).unwrap());
+        let other = 4_000_000_456;
+        let member = |g: u32| g == group;
+        let why = resolve_unreplaceable_by(&git, other, &member).unwrap_err();
+        assert!(why.contains("group can write"), "{why}");
+        assert!(resolve_unreplaceable_by(&git, other, &|_| false).is_ok());
     }
 
     #[test]
@@ -1085,19 +1225,26 @@ mod tests {
         std::fs::set_permissions(open.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
         let link = safe.path().join("git");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        let why = job_can_replace(&link, other, other_gid).unwrap_err();
+        let why = resolve_unreplaceable(&link, other, other_gid).unwrap_err();
         assert!(why.contains("anyone can write"), "{why}");
         // A link through a second link in a writable folder.
         let hop = open.path().join("hop");
         std::os::unix::fs::symlink("/bin/sh", &hop).unwrap();
         let link2 = safe.path().join("git2");
         std::os::unix::fs::symlink(&hop, &link2).unwrap();
-        let why = job_can_replace(&link2, other, other_gid).unwrap_err();
+        let why = resolve_unreplaceable(&link2, other, other_gid).unwrap_err();
+        assert!(why.contains("anyone can write"), "{why}");
+        // A folder on the way that is a link into a writable folder.
+        std::fs::create_dir(open.path().join("real")).unwrap();
+        script(&open.path().join("real"), "git", "exit 0\n");
+        std::os::unix::fs::symlink(open.path().join("real"), safe.path().join("bin")).unwrap();
+        let why =
+            resolve_unreplaceable(&safe.path().join("bin/git"), other, other_gid).unwrap_err();
         assert!(why.contains("anyone can write"), "{why}");
         // A dangling link fails closed.
         std::fs::set_permissions(open.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_file(&target).unwrap();
-        let why = job_can_replace(&link, other, other_gid).unwrap_err();
+        let why = resolve_unreplaceable(&link, other, other_gid).unwrap_err();
         assert!(why.contains("can't"), "{why}");
     }
 
