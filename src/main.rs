@@ -103,8 +103,11 @@ async fn init(config: &Path, token_file: Option<&Path>, repair: bool) -> ExitCod
     } else {
         aule::init::run_with_token(&mut prompt, &host, config, None, token).await
     };
-    // init saved its own copy under the config's secrets folder.
-    if let (Ok(_), Some(file)) = (&done, token_file) {
+    // A pool was added: init saved its own copy of the token under the
+    // config's secrets folder.
+    if let (Ok(done), Some(file)) = (&done, token_file)
+        && !done.pool.is_empty()
+    {
         println!(
             "\n{} was not deleted. Delete it if it was only there for this.",
             file.display()

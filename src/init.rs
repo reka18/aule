@@ -68,8 +68,10 @@ impl Prompt for Terminal {
         println!("{line}");
     }
     fn interactive(&self) -> bool {
+        // What dialoguer goes by: it draws on stderr and reads keys from
+        // the terminal itself, not from stdin.
         use std::io::IsTerminal;
-        std::io::stdin().is_terminal()
+        std::io::stderr().is_terminal()
     }
 }
 
@@ -277,8 +279,9 @@ pub async fn run(
 }
 
 /// [`run`], with the token already given (`aule init --token-file`) instead
-/// of asked for. It's checked the same way; a token that fails is an error,
-/// not a prompt to try another.
+/// of asked for. It's checked the same way. A token that fails is an error
+/// (`Error::BadToken`), unless the prompt is interactive: then init says
+/// why and asks for one.
 pub async fn run_with_token(
     prompt: &mut dyn Prompt,
     host: &dyn Host,
@@ -1240,10 +1243,18 @@ async fn reuse_token(
                 }
                 return Ok(None);
             }
-            Err(why) => prompt.say(&format!(
+            Err(TokenError::Rejected(why)) => prompt.say(&format!(
                 "Pool {pool}'s token ({}) can't be used here: {why}",
                 file.display()
             )),
+            // GitHub can't be asked: the other pools' tokens would fare no
+            // better, each after its own timeout.
+            Err(TokenError::Unchecked(why)) => {
+                prompt.say(&format!(
+                    "The tokens other pools use weren't checked for reuse: {why}"
+                ));
+                return Ok(None);
+            }
         }
     }
     Ok(None)
@@ -1281,23 +1292,40 @@ async fn ask_token(
 }
 
 /// Checks the token works and can manage runners in `scope`.
-async fn check_token(client: &Client, scope: &Scope) -> Result<String, String> {
+/// Why a token didn't pass `check_token`.
+enum TokenError {
+    /// GitHub answered: the token is bad, or can't manage runners there.
+    Rejected(String),
+    /// GitHub couldn't be asked (the network, a rate limit, an outage), so
+    /// nothing is known about the token.
+    Unchecked(String),
+}
+
+impl std::fmt::Display for TokenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (TokenError::Rejected(why) | TokenError::Unchecked(why)) = self;
+        f.write_str(why)
+    }
+}
+
+async fn check_token(client: &Client, scope: &Scope) -> Result<String, TokenError> {
+    use TokenError::{Rejected, Unchecked};
     let info = client.token_info().await.map_err(|e| match e {
         github::Error::Fatal { status: 401, .. } => {
-            "GitHub rejected this token (bad credentials, expired or revoked).".to_owned()
+            Rejected("GitHub rejected this token (bad credentials, expired or revoked).".to_owned())
         }
-        e => format!("couldn't check the token: {e}"),
+        e => Unchecked(format!("couldn't check the token: {e}")),
     })?;
     let where_ = match scope {
         Scope::Org(o) => format!("organization {o}"),
         Scope::Repo { owner, repo } => format!("repository {owner}/{repo}"),
     };
     let runners = client.list_runners(scope).await.map_err(|e| match e {
-        github::Error::Fatal { status: 403 | 404, .. } => format!(
+        github::Error::Fatal { status: 403 | 404, .. } => Rejected(format!(
             "the token works ({}) but can't manage runners in {where_}. Check the resource owner and the permission above.",
             info.login
-        ),
-        e => format!("couldn't list runners in {where_}: {e}"),
+        )),
+        e => Unchecked(format!("couldn't list runners in {where_}: {e}")),
     })?;
     let mut s = format!(
         "token for {} ({}) can manage runners in {where_} ({} registered)",

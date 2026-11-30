@@ -1967,11 +1967,35 @@ async fn a_second_pool_for_the_same_organization_is_offered_the_first_one_s_toke
     assert!(!log.contains("? Token (input is hidden)"), "{log}");
     let c = Config::load(&cfg).unwrap();
     assert_eq!(c.pools.len(), 2, "{log}");
-    // The new pool has its own copy.
-    for p in c.pools.values() {
-        let file = p.auth.token_file.as_ref().unwrap();
-        assert_eq!(std::fs::read_to_string(file).unwrap().trim(), GOOD, "{log}");
-    }
+    // The new pool has its own copy, root's alone.
+    let second = dir.path().join("secrets/auditramp-2.token");
+    assert_eq!(
+        c.pools["auditramp-2"].auth.token_file.as_deref(),
+        Some(second.as_path()),
+        "{log}"
+    );
+    assert_eq!(std::fs::read_to_string(&second).unwrap().trim(), GOOD);
+    let mode = std::fs::metadata(&second).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+
+    // No: the token is asked for, and the typed one saved.
+    let mut answers = vec!["0", "0", "auditRAMP", "n"];
+    answers.extend(&happy("<default>")[2..]);
+    let mut s = Script::new(&answers);
+    init::run(&mut s, &FakeHost::new(), &cfg, Some(&gh.uri()))
+        .await
+        .unwrap();
+    let log = s.text();
+    let at = |needle: &str| {
+        log.find(needle)
+            .unwrap_or_else(|| panic!("{needle}: {log}"))
+    };
+    assert!(
+        at("? Use the same token for this pool?") < at("? Token (input is hidden)"),
+        "{log}"
+    );
+    let c = Config::load(&cfg).unwrap();
+    assert_eq!(c.pools.len(), 3, "{log}");
 
     // A token GitHub no longer accepts isn't offered: it is asked for.
     for p in c.pools.values() {
@@ -1980,7 +2004,9 @@ async fn a_second_pool_for_the_same_organization_is_offered_the_first_one_s_toke
     let mut answers = vec!["0"];
     answers.extend(happy("<default>"));
     let mut s = Script::new(&answers);
-    let _ = init::run(&mut s, &FakeHost::new(), &cfg, Some(&gh.uri())).await;
+    init::run(&mut s, &FakeHost::new(), &cfg, Some(&gh.uri()))
+        .await
+        .unwrap();
     let log = s.text();
     assert!(
         log.contains(&format!(
@@ -2013,8 +2039,63 @@ async fn a_pool_for_another_organization_isn_t_offered_a_token() {
     let mut answers = vec!["0"];
     answers.extend(happy("<default>"));
     let mut s = Script::new(&answers);
-    let _ = init::run(&mut s, &FakeHost::new(), &cfg, Some(&gh.uri())).await;
+    init::run(&mut s, &FakeHost::new(), &cfg, Some(&gh.uri()))
+        .await
+        .unwrap();
     let log = s.text();
     assert!(!log.contains("already has a token"), "{log}");
     assert!(log.contains("? Token (input is hidden)"), "{log}");
+}
+
+#[tokio::test]
+async fn a_pool_whose_token_file_is_missing_or_empty_is_passed_over() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("secrets")).unwrap();
+    for (n, make) in [false, true].into_iter().enumerate() {
+        let cfg = dir.path().join(format!("{n}.toml"));
+        let file = dir.path().join(format!("secrets/first-{n}.token"));
+        if make {
+            std::fs::write(&file, "\n").unwrap();
+        }
+        std::fs::write(
+            &cfg,
+            format!(
+                "[pools.first]\nscope = {{ org = \"auditRAMP\" }}\nauth = {{ token_file = \"{}\" }}\nslots = 1\n",
+                file.display()
+            ),
+        )
+        .unwrap();
+        let mut answers = vec!["0"];
+        answers.extend(happy("<default>"));
+        let mut s = Script::new(&answers);
+        let _ = init::run(&mut s, &FakeHost::new(), &cfg, Some(&gh.uri())).await;
+        let log = s.text();
+        assert!(!log.contains("already has a token"), "{log}");
+        assert!(!log.contains("can't be used here"), "{log}");
+        assert!(log.contains("? Token (input is hidden)"), "{log}");
+        assert!(
+            log.contains("? Apply these changes?"),
+            "init went on: {log}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn when_github_can_t_be_asked_no_pool_s_token_is_called_unusable() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config_with_a_pool(dir.path(), &gh).await;
+    // Nothing listens here: every check fails without an answer.
+    let mut s = Script::new(&["0", "0", "auditRAMP", "", "n"]);
+    let err = init::run(&mut s, &FakeHost::new(), &cfg, Some("http://127.0.0.1:9"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Cancelled), "{err}");
+    let log = s.text();
+    assert!(
+        log.contains("The tokens other pools use weren't checked for reuse:"),
+        "{log}"
+    );
+    assert!(!log.contains("can't be used here"), "{log}");
 }
