@@ -363,7 +363,7 @@ async fn repair_host(
     } else if !fixes.left_alone && fixes.binary == Binary::AsIs {
         prompt.say("✓ only root can change this aulë");
     }
-    let left_alone = fixes.left_alone;
+    let left_alone = fixes.left_alone || fixes.lfs_failed.get();
     let copy = fixes.copy(host);
     // A definition changed by an earlier run that wasn't reloaded counts,
     // as does a copy from an earlier run that aulë wasn't restarted for.
@@ -437,6 +437,8 @@ struct Fixes {
     repoint: Option<(PathBuf, PathBuf)>,
     /// Set the Git LFS filter in git's system config.
     lfs: Option<crate::lfs::Fix>,
+    /// Setting it failed; init carried on, and doctor reports it.
+    lfs_failed: std::cell::Cell<bool>,
     /// Something was found that init won't fix: a fix was declined or
     /// can't be offered.
     left_alone: bool,
@@ -464,21 +466,22 @@ impl Fixes {
             State::Missing(fix) => self.lfs = Some(fix),
             State::NoGitLfs => {
                 prompt.say(&format!(
-                    "git-lfs isn't installed, and a pool's jobs need it. Install it (brew \
-                     install git-lfs, or sudo apt install git-lfs), then run: sudo {} init \
-                     --repair",
+                    "git-lfs isn't on the default PATH, and a pool's jobs need it. Install \
+                     it (brew install git-lfs, or sudo apt install git-lfs), then run: sudo \
+                     {} init --repair",
                     doctor::sh_quote(&host.service_binary()?.0)
                 ));
                 self.left_alone = true;
             }
             State::NoGit => {
-                prompt.say("git isn't installed, so the Git LFS filter can't be set.");
+                prompt.say("git isn't on the default PATH, so the Git LFS filter can't be set.");
                 self.left_alone = true;
             }
             State::CantSet(why) => {
                 prompt.say(&format!(
-                    "The Git LFS filter can't be set from here: {why}. Set it as the user \
-                     who owns that git with: git lfs install --system"
+                    "The Git LFS filter can't be checked or set from here: {why}. If \
+                     doctor's check below fails, set it as a user who can write that git's \
+                     system config with: git lfs install --system"
                 ));
                 self.left_alone = true;
             }
@@ -539,9 +542,19 @@ impl Fixes {
                 ))
             ));
         }
+        // A failure here doesn't stop the rest: the pool is still written,
+        // and doctor's filter check keeps aulë from starting on it.
         if let Some(fix) = &self.lfs {
-            host.set_lfs_filter(fix)?;
-            prompt.say("✓ set the Git LFS filter in git's system config");
+            match host.set_lfs_filter(fix) {
+                Ok(()) => prompt.say("✓ set the Git LFS filter in git's system config"),
+                Err(e) => {
+                    prompt.say(&format!(
+                        "✗ couldn't set the Git LFS filter: {e}. Set it as a user who can \
+                         write that git's system config with: git lfs install --system"
+                    ));
+                    self.lfs_failed.set(true);
+                }
+            }
         }
         Ok(())
     }
@@ -631,6 +644,7 @@ fn ask_fixes(prompt: &mut dyn Prompt, host: &dyn Host) -> Result<Fixes, Error> {
         binary: Binary::AsIs,
         repoint: None,
         lfs: None,
+        lfs_failed: std::cell::Cell::new(false),
         left_alone: false,
     };
     let Some(why) = why else {

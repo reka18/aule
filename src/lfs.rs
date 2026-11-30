@@ -49,8 +49,13 @@ pub fn state() -> State {
     if which("git-lfs").is_none() {
         return State::NoGitLfs;
     }
-    let Some(git) = which("git").and_then(|g| std::fs::canonicalize(g).ok()) else {
+    let Some(found) = which("git").and_then(|g| std::fs::canonicalize(g).ok()) else {
         return State::NoGit;
+    };
+    let (git, shim) = match behind_apple_shim(&found) {
+        Ok(Some(real)) => (real, true),
+        Ok(None) => (found, false),
+        Err(e) => return State::CantSet(e),
     };
     let as_user = match crate::service::not_root_only(&git) {
         None => None,
@@ -67,9 +72,43 @@ pub fn state() -> State {
     let fix = Fix { git, as_user };
     match has_filter(&fix, &[]) {
         Ok(true) => State::Set,
+        // An Xcode that belongs to the admin: its git's system config is
+        // still root's /etc/gitconfig, which that user can't write.
+        Ok(false) if shim && fix.as_user.is_some() => State::CantSet(format!(
+            "/usr/bin/git runs {}, which isn't root's alone, and its system config is root's",
+            fix.git.display()
+        )),
         Ok(false) => State::Missing(fix),
         Err(e) => State::CantSet(e.to_string()),
     }
+}
+
+/// On macOS `/usr/bin/git` is Apple's shim: it runs the git of the
+/// selected developer folder (Xcode or the Command Line Tools), and an
+/// Xcode can belong to the admin. Returns that git, to be checked and run
+/// directly. `None` when `git` isn't the shim.
+#[cfg(target_os = "macos")]
+fn behind_apple_shim(git: &Path) -> Result<Option<PathBuf>, String> {
+    if git != Path::new("/usr/bin/git") {
+        return Ok(None);
+    }
+    let real = std::fs::canonicalize("/var/db/xcode_select_link")
+        .map(|dev| dev.join("usr/bin/git"))
+        .map_err(|e| format!("no developer tools are selected for /usr/bin/git to run: {e}"))?;
+    if real.is_file() {
+        Ok(Some(real))
+    } else {
+        Err(format!(
+            "/usr/bin/git would run {}, which isn't there",
+            real.display()
+        ))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::unnecessary_wraps)]
+fn behind_apple_shim(_git: &Path) -> Result<Option<PathBuf>, String> {
+    Ok(None)
 }
 
 /// Sets the filter in git's system config and checks that it took.
@@ -78,6 +117,15 @@ pub fn set(fix: &Fix) -> std::io::Result<()> {
 }
 
 fn set_with(fix: &Fix, extra_env: &[(&str, &str)]) -> std::io::Result<()> {
+    // A system config git creates must be readable by job users whatever
+    // the admin's umask: a git that can't read it fails every command.
+    let old = nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o022));
+    let done = set_keys(fix, extra_env);
+    nix::sys::stat::umask(old);
+    done
+}
+
+fn set_keys(fix: &Fix, extra_env: &[(&str, &str)]) -> std::io::Result<()> {
     for (key, value) in FILTER {
         let out = git(fix, extra_env)?
             .args(["config", "--system", key, value])
@@ -107,8 +155,9 @@ fn has_filter(fix: &Fix, extra_env: &[(&str, &str)]) -> std::io::Result<bool> {
         .output()?;
     match out.status.code() {
         Some(0) => Ok(!out.stdout.iter().all(u8::is_ascii_whitespace)),
-        // Unset, or no system config file at all.
-        Some(1) => Ok(false),
+        // Unset, or no system config file at all. With a message it is a
+        // git that couldn't run or couldn't read its config.
+        Some(1) if out.stderr.iter().all(u8::is_ascii_whitespace) => Ok(false),
         _ => {
             let err = String::from_utf8_lossy(&out.stderr);
             // git 2.x says this, with status 128, when the file doesn't exist.
@@ -164,7 +213,10 @@ fn which(tool: &str) -> Option<PathBuf> {
     DEFAULT_PATH
         .split(':')
         .map(|dir| Path::new(dir).join(tool))
-        .find(|p| p.is_file())
+        .find(|p| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
 }
 
 #[cfg(test)]
@@ -198,6 +250,36 @@ mod tests {
         // Setting it again changes nothing.
         set_with(&fix, &env).unwrap();
         assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+
+        // Everyone can read the file git created. (The umask is the
+        // process's, shared with other tests, so a strict one isn't set here.)
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&config).unwrap().permissions().mode();
+            assert_eq!(mode & 0o044, 0o044, "{mode:o}");
+        }
+
+        // A git that exits 1 with a message couldn't run or read its
+        // config: that isn't "unset".
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fake = dir.path().join("git");
+            std::fs::write(
+                &fake,
+                "#!/bin/sh\necho 'xcrun: error: invalid active developer path' >&2\nexit 1\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let broken = Fix {
+                git: fake,
+                as_user: None,
+            };
+            let err = has_filter(&broken, &[]).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid active developer path"),
+                "{err}"
+            );
+        }
 
         // A config git can't write to is an error that names the key.
         let nowhere = dir.path().join("missing/gitconfig");

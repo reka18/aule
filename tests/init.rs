@@ -96,6 +96,8 @@ struct FakeHost {
     reloaded: RefCell<Vec<bool>>,
     /// The Git LFS filter's state on this fake machine.
     lfs: aule::lfs::State,
+    /// Setting the filter fails with this.
+    lfs_fails: Option<String>,
     /// Each time the filter was set.
     lfs_set: RefCell<Vec<aule::lfs::Fix>>,
     /// The service manager still holds the definition from before a change.
@@ -125,6 +127,7 @@ impl FakeHost {
             repointed: RefCell::default(),
             reloaded: RefCell::default(),
             lfs: aule::lfs::State::Set,
+            lfs_fails: None,
             lfs_set: RefCell::default(),
             definition_not_loaded: false,
             runs_old_binary: false,
@@ -252,6 +255,9 @@ impl Host for FakeHost {
         self.lfs.clone()
     }
     fn set_lfs_filter(&self, fix: &aule::lfs::Fix) -> std::io::Result<()> {
+        if let Some(e) = &self.lfs_fails {
+            return Err(std::io::Error::other(e.clone()));
+        }
         self.lfs_set.borrow_mut().push(fix.clone());
         Ok(())
     }
@@ -1834,6 +1840,21 @@ async fn repair_sets_a_missing_git_lfs_filter_and_says_when_it_can_t() {
     assert!(host.started.borrow().is_empty(), "{log}");
     assert!(log.contains("nothing changed, so no restart"), "{log}");
 
+    // Setting it fails: said, and repair carries on to doctor.
+    let host = FakeHost {
+        lfs_fails: Some("could not lock config file".into()),
+        ..with(State::Missing(brew_git()))
+    };
+    let mut s = Script::new(&["<default>"]);
+    init::repair(&mut s, &host, &cfg).await.unwrap();
+    let log = s.text();
+    assert!(
+        log.contains("✗ couldn't set the Git LFS filter: could not lock config file"),
+        "{log}"
+    );
+    assert!(log.contains("Checking this host"), "{log}");
+    assert!(!log.contains("Nothing needed changing"), "{log}");
+
     // Declined: not set.
     let host = with(State::Missing(brew_git()));
     let mut s = Script::new(&["n"]);
@@ -1854,10 +1875,10 @@ async fn repair_sets_a_missing_git_lfs_filter_and_says_when_it_can_t() {
     // git-lfs isn't installed, or the filter can't be set: said, with
     // what to do, and the host isn't called healthy.
     for (state, text) in [
-        (State::NoGitLfs, "git-lfs isn't installed"),
+        (State::NoGitLfs, "git-lfs isn't on the default PATH"),
         (
             State::CantSet("/opt/homebrew belongs to ray".into()),
-            "can't be set from here: /opt/homebrew belongs to ray",
+            "can't be checked or set from here: /opt/homebrew belongs to ray",
         ),
     ] {
         let host = with(state);
