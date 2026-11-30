@@ -192,6 +192,10 @@ impl doctor::Env for FakeEnv {
     fn find_tool(&self, tool: &str, _path: &str) -> Option<PathBuf> {
         Some(Path::new("/fake/bin").join(tool))
     }
+    // Not this Mac's developer tools either.
+    fn developer_dir(&self) -> Option<Result<PathBuf, String>> {
+        None
+    }
     // The fake machine's service, never the real one's.
     fn service_binary(&self) -> Result<Option<PathBuf>, String> {
         Ok(self.service_binary.as_ref().map(|(bin, _)| bin.clone()))

@@ -92,9 +92,11 @@ fn behind_apple_shim(git: &Path) -> Result<Option<PathBuf>, String> {
     if git != Path::new("/usr/bin/git") {
         return Ok(None);
     }
-    let real = std::fs::canonicalize("/var/db/xcode_select_link")
+    // The folder the shim uses with no DEVELOPER_DIR, as doctor finds it.
+    let real = crate::doctor::developer_dir()
+        .unwrap_or_else(|| Err("not macOS".to_owned()))
         .map(|dev| dev.join("usr/bin/git"))
-        .map_err(|e| format!("no developer tools are selected for /usr/bin/git to run: {e}"))?;
+        .map_err(|why| format!("/usr/bin/git has no developer tools to run: {why}"))?;
     if real.is_file() {
         Ok(Some(real))
     } else {
