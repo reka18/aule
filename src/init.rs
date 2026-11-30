@@ -22,6 +22,11 @@ pub trait Prompt {
     fn secret(&mut self, prompt: &str) -> std::io::Result<String>;
     fn confirm(&mut self, prompt: &str, default: bool) -> std::io::Result<bool>;
     fn say(&mut self, line: &str);
+    /// Whether someone is there to answer: a question can then stand in
+    /// for an error. `false` for input from a pipe or a script.
+    fn interactive(&self) -> bool {
+        false
+    }
 }
 
 /// The real terminal.
@@ -61,6 +66,12 @@ impl Prompt for Terminal {
     }
     fn say(&mut self, line: &str) {
         println!("{line}");
+    }
+    fn interactive(&self) -> bool {
+        // What dialoguer goes by: it draws on stderr and reads keys from
+        // the terminal itself, not from stdin.
+        use std::io::IsTerminal;
+        std::io::stderr().is_terminal()
     }
 }
 
@@ -268,8 +279,9 @@ pub async fn run(
 }
 
 /// [`run`], with the token already given (`aule init --token-file`) instead
-/// of asked for. It's checked the same way; a token that fails is an error,
-/// not a prompt to try another.
+/// of asked for. It's checked the same way. A token that fails is an error
+/// (`Error::BadToken`), unless the prompt is interactive: then init says
+/// why and asks for one.
 pub async fn run_with_token(
     prompt: &mut dyn Prompt,
     host: &dyn Host,
@@ -747,7 +759,10 @@ async fn ask_all(
     let scope = ask_scope(prompt)?;
     let (client, token) = match given_token {
         Some(t) => given(prompt, &scope, api, t).await?,
-        None => ask_token(prompt, &scope, api).await?,
+        None => match reuse_token(prompt, existing, &scope, api).await? {
+            Some(reused) => reused,
+            None => ask_token(prompt, &scope, api).await?,
+        },
     };
     let scope = match client.canonical_scope(&scope).await {
         Ok(canonical) => {
@@ -1027,6 +1042,8 @@ struct Existing {
     pools: Vec<(String, u32)>,
     /// A pool requires `git-lfs`.
     lfs: bool,
+    /// Each pool's name, where it registers, and its token file.
+    tokens: Vec<(String, Scope, PathBuf)>,
     api_url: Option<String>,
 }
 
@@ -1041,6 +1058,7 @@ impl Existing {
                     text: String::new(),
                     pools: vec![],
                     lfs: false,
+                    tokens: vec![],
                     api_url: None,
                 });
             }
@@ -1066,12 +1084,34 @@ impl Existing {
                 .pools
                 .values()
                 .any(|p| p.require_tools.iter().any(|t| t == "git-lfs"));
+        let tokens = if template {
+            vec![]
+        } else {
+            cfg.pools
+                .iter()
+                .filter_map(|(name, p)| {
+                    let scope = match (&p.scope.org, &p.scope.repo) {
+                        (Some(org), _) => Scope::Org(org.clone()),
+                        (None, Some(repo)) => {
+                            let (owner, repo) = repo.split_once('/')?;
+                            Scope::Repo {
+                                owner: owner.into(),
+                                repo: repo.into(),
+                            }
+                        }
+                        (None, None) => return None,
+                    };
+                    Some((name.clone(), scope, p.auth.token_file.clone()?))
+                })
+                .collect()
+        };
         Ok(Existing {
             file_exists: true,
             template,
             text,
             pools,
             lfs,
+            tokens,
             api_url,
         })
     }
@@ -1160,8 +1200,64 @@ async fn given(
             prompt.say(&format!("  ✓ {summary}"));
             Ok((client, token))
         }
+        // Someone is there to type another one: explain, and ask.
+        Err(why) if prompt.interactive() => {
+            prompt.say(&format!(
+                "  ✗ the token from --token-file can't be used: {why}"
+            ));
+            ask_token(prompt, scope, api).await
+        }
         Err(why) => Err(Error::BadToken(format!("{why}\n{}", token_help(scope)))),
     }
+}
+
+/// Step 2. Offers the token another pool already uses for the same
+/// organization or repository, if GitHub still accepts it there. The new
+/// pool gets its own copy of it. `None`: ask for one.
+async fn reuse_token(
+    prompt: &mut dyn Prompt,
+    existing: &Existing,
+    scope: &Scope,
+    api: &str,
+) -> Result<Option<(Client, String)>, Error> {
+    let same = |other: &Scope| describe(other).eq_ignore_ascii_case(&describe(scope));
+    for (pool, _, file) in existing.tokens.iter().filter(|(_, s, _)| same(s)) {
+        // A file that can't be read is doctor's to report.
+        let Ok(token) = std::fs::read_to_string(file).map(|t| t.trim().to_owned()) else {
+            continue;
+        };
+        if token.is_empty() {
+            continue;
+        }
+        let client = Client::with_base(api, Secret::new(token.clone()))
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        match check_token(&client, scope).await {
+            Ok(summary) => {
+                prompt.say(&format!(
+                    "Pool {pool} already has a token for {} ({}).\n  ✓ {summary}",
+                    describe(scope),
+                    file.display()
+                ));
+                if prompt.confirm("Use the same token for this pool?", true)? {
+                    return Ok(Some((client, token)));
+                }
+                return Ok(None);
+            }
+            Err(TokenError::Rejected(why)) => prompt.say(&format!(
+                "Pool {pool}'s token ({}) can't be used here: {why}",
+                file.display()
+            )),
+            // GitHub can't be asked: the other pools' tokens would fare no
+            // better, each after its own timeout.
+            Err(TokenError::Unchecked(why)) => {
+                prompt.say(&format!(
+                    "The tokens other pools use weren't checked for reuse: {why}"
+                ));
+                return Ok(None);
+            }
+        }
+    }
+    Ok(None)
 }
 
 async fn ask_token(
@@ -1196,23 +1292,40 @@ async fn ask_token(
 }
 
 /// Checks the token works and can manage runners in `scope`.
-async fn check_token(client: &Client, scope: &Scope) -> Result<String, String> {
+/// Why a token didn't pass `check_token`.
+enum TokenError {
+    /// GitHub answered: the token is bad, or can't manage runners there.
+    Rejected(String),
+    /// GitHub couldn't be asked (the network, a rate limit, an outage), so
+    /// nothing is known about the token.
+    Unchecked(String),
+}
+
+impl std::fmt::Display for TokenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (TokenError::Rejected(why) | TokenError::Unchecked(why)) = self;
+        f.write_str(why)
+    }
+}
+
+async fn check_token(client: &Client, scope: &Scope) -> Result<String, TokenError> {
+    use TokenError::{Rejected, Unchecked};
     let info = client.token_info().await.map_err(|e| match e {
         github::Error::Fatal { status: 401, .. } => {
-            "GitHub rejected this token (bad credentials, expired or revoked).".to_owned()
+            Rejected("GitHub rejected this token (bad credentials, expired or revoked).".to_owned())
         }
-        e => format!("couldn't check the token: {e}"),
+        e => Unchecked(format!("couldn't check the token: {e}")),
     })?;
     let where_ = match scope {
         Scope::Org(o) => format!("organization {o}"),
         Scope::Repo { owner, repo } => format!("repository {owner}/{repo}"),
     };
     let runners = client.list_runners(scope).await.map_err(|e| match e {
-        github::Error::Fatal { status: 403 | 404, .. } => format!(
+        github::Error::Fatal { status: 403 | 404, .. } => Rejected(format!(
             "the token works ({}) but can't manage runners in {where_}. Check the resource owner and the permission above.",
             info.login
-        ),
-        e => format!("couldn't list runners in {where_}: {e}"),
+        )),
+        e => Unchecked(format!("couldn't list runners in {where_}: {e}")),
     })?;
     let mut s = format!(
         "token for {} ({}) can manage runners in {where_} ({} registered)",
