@@ -41,7 +41,7 @@ Every requirement below traces to a real failure seen running `bare-metal-gha-au
 
 **Non-goals (v1)**
 - Windows.
-- Kubernetes. Use actions-runner-controller for that.
+- Kubernetes. Use actions-runner-controller for that. The README, "Why aulë", says when each fits.
 - Demand-based autoscaling across machines. An optional bounded mode within one machine is a v2 candidate (§13).
 - Running jobs in containers or VMs per job. Isolation is a v2 candidate (§13).
 - Replacing the GitHub runner itself. aulë drives the official `actions/runner`.
