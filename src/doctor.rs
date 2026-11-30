@@ -111,6 +111,10 @@ pub trait Env {
     fn not_root_only(&self, exe: &Path) -> Option<String> {
         crate::service::not_root_only(exe)
     }
+    /// Why a copy there would be no safer; `None` when init can make one.
+    fn copy_blocked(&self) -> Option<String> {
+        crate::service::copy_blocked()
+    }
     /// Where `aule init` keeps its root-owned copy of aulë.
     fn root_copy(&self) -> PathBuf {
         PathBuf::from(crate::service::ROOT_COPY)
@@ -270,16 +274,36 @@ fn service_check(env: &dyn Env) -> Check {
             );
         }
     }
-    // A warning for now: `aule init` can't yet move the service to another
-    // binary, and it won't start aulë after a failed check.
+    // A failure: whoever can change that file runs as root at the next
+    // start. `aule init --repair` moves a service that runs aule by its
+    // full path to a copy only root can change.
     if let Some(why) = env.not_root_only(&bin) {
+        let named_aule = bin.file_name() == Some(std::ffi::OsStr::new("aule"));
+        // init --repair is the fix only where init can act: it moves a
+        // service to its copy, unless the copy's folder isn't root's either
+        // or the service already runs from there.
+        let by_hand = "Don't copy that file. Install a build you trust where only root can \
+                       change it, and point the service at that";
+        let fix = match env.current_exe() {
+            Ok(exe) if named_aule && bin != env.root_copy() => match env.copy_blocked() {
+                None => format!(
+                    "`sudo {} init --repair` offers a copy only root can change and points \
+                     the service at it. Don't copy that file by hand unless you trust it",
+                    sh_quote(&exe)
+                ),
+                Some(blocked) => format!(
+                    "aule init would copy aulë to {}, but {blocked}. Make that root's alone \
+                     and run `sudo {} init --repair`, or: {by_hand}",
+                    env.root_copy().display(),
+                    sh_quote(&exe)
+                ),
+            },
+            _ => by_hand.to_owned(),
+        };
         return check(
-            Status::Warn,
+            Status::Fail,
             what,
-            format!(
-                "the service runs {shown} as root, but {why}: {ROOT_RISK}. Don't copy that file. Install a build you trust where only root can \
-                 change it, and point the service at that"
-            ),
+            format!("the service runs {shown} as root, but {why}: {ROOT_RISK}. {fix}"),
         );
     }
     // A wrapper (nice, env, a shell) starts aulë: its own file says nothing
@@ -1131,6 +1155,8 @@ mod tests {
         exe_not_root_only: Option<String>,
         /// Where init's root-owned copy is on this machine, if not the usual place.
         root_copy: Option<PathBuf>,
+        /// Why init can't make that copy, if it can't.
+        copy_blocked: Option<String>,
     }
 
     impl Env for ServiceEnv {
@@ -1142,6 +1168,9 @@ mod tests {
         }
         fn current_exe(&self) -> std::io::Result<PathBuf> {
             Ok(self.exe.clone())
+        }
+        fn copy_blocked(&self) -> Option<String> {
+            self.copy_blocked.clone()
         }
         fn root_copy(&self) -> PathBuf {
             self.root_copy
@@ -1165,6 +1194,7 @@ mod tests {
             not_root_only: not_root_only.map(str::to_owned),
             exe_not_root_only: None,
             root_copy: None,
+            copy_blocked: None,
         })
     }
 
@@ -1219,6 +1249,7 @@ mod tests {
             not_root_only: None,
             exe_not_root_only: Some("/home/ray belongs to ray".into()),
             root_copy: None,
+            copy_blocked: None,
         });
         assert_eq!(c.status, Status::Warn, "{c}");
         assert!(
@@ -1234,6 +1265,7 @@ mod tests {
             not_root_only: None,
             exe_not_root_only: Some("/home/ray belongs to ray".into()),
             root_copy: Some(bin.clone()),
+            copy_blocked: None,
         });
         let real = std::fs::canonicalize(&newer).unwrap();
         assert!(
@@ -1249,6 +1281,7 @@ mod tests {
             not_root_only: None,
             exe_not_root_only: None,
             root_copy: Some(bin.clone()),
+            copy_blocked: None,
         });
         assert!(c.detail.contains("sudo install -o root -m 755 "), "{c}");
         // A path with a space is quoted in the command.
@@ -1264,14 +1297,20 @@ mod tests {
         );
         assert_eq!(sh_quote(Path::new("/a/it's")), "'/a/it'\\''s'");
 
-        // Someone else can change it: a warning whatever its contents,
-        // and no command that would copy the suspect file.
+        // Someone else can change it: a failure whatever its contents.
+        // The fix is init --repair, by this aule's full path, and no
+        // command that would copy the suspect file.
         for exe in [&bin, &newer] {
             let c = service(&bin, exe, Some("/x belongs to ray"));
-            assert_eq!(c.status, Status::Warn, "{c}");
+            assert_eq!(c.status, Status::Fail, "{c}");
             assert!(c.detail.contains("/x belongs to ray"), "{c}");
             assert!(c.detail.contains(ROOT_RISK), "{c}");
             assert!(!c.detail.contains("sudo install"), "{c}");
+            assert!(
+                c.detail
+                    .contains(&format!("`sudo {} init --repair`", exe.display())),
+                "{c}"
+            );
         }
     }
 
@@ -1287,10 +1326,37 @@ mod tests {
         assert!(c.detail.contains(UNVERIFIED), "{c}");
         assert!(!c.detail.contains("sudo install"), "{c}");
         // Whatever the service starts is still checked for who can change it.
+        // Nor where init can't act: no safe place for the copy, or the
+        // service already runs from where the copy goes.
+        let aule = dir.path().join("aule");
+        for (root_copy, copy_blocked) in [
+            (None, Some("/usr/local/bin belongs to ray".to_owned())),
+            (Some(aule.clone()), None),
+        ] {
+            let blocked = copy_blocked.is_some();
+            let c = service_check(&ServiceEnv {
+                bin: Ok(Some(aule.clone())),
+                exe: aule.clone(),
+                not_root_only: Some("/x belongs to ray".into()),
+                exe_not_root_only: None,
+                root_copy,
+                copy_blocked,
+            });
+            assert_eq!(c.status, Status::Fail, "{c}");
+            assert!(c.detail.contains("Install a build you trust"), "{c}");
+            assert_eq!(
+                c.detail
+                    .contains("/usr/local/bin belongs to ray. Make that root's alone"),
+                blocked,
+                "{c}"
+            );
+        }
+        // init doesn't move a wrapper, so --repair isn't the advice.
         let c = service(&nice, &exe, Some("/x belongs to ray"));
-        assert_eq!(c.status, Status::Warn, "{c}");
+        assert_eq!(c.status, Status::Fail, "{c}");
         assert!(c.detail.contains(ROOT_RISK), "{c}");
         assert!(!c.detail.contains("sudo install"), "{c}");
+        assert!(!c.detail.contains("init --repair"), "{c}");
     }
 
     #[test]
@@ -1323,6 +1389,7 @@ mod tests {
             not_root_only: None,
             exe_not_root_only: None,
             root_copy: None,
+            copy_blocked: None,
         };
         let c = service_check(&env(Ok(None)));
         assert_eq!(c.status, Status::Warn, "{c}");
