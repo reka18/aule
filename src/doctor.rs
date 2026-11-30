@@ -1150,7 +1150,9 @@ const APPLE_GIT: &str = "/usr/bin/git";
 /// The developer folder the system has selected, read from the link
 /// `xcode-select` keeps. No process is run: without developer tools,
 /// `xcode-select -p` and the shims themselves can open an install dialog.
+// `Option` for the systems that have no such folder (below).
 #[cfg(target_os = "macos")]
+#[allow(clippy::unnecessary_wraps)]
 fn developer_dir() -> Option<Result<PathBuf, String>> {
     Some(
         std::fs::canonicalize("/var/db/xcode_select_link")
