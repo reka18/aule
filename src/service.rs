@@ -17,6 +17,11 @@ pub enum State {
 pub const RESTART_COMMAND: &str = "sudo launchctl kill TERM system/io.github.reka18.aule";
 #[cfg(not(target_os = "macos"))]
 pub const RESTART_COMMAND: &str = "sudo systemctl restart aule";
+/// What to run by hand so the service picks up a changed definition.
+#[cfg(target_os = "macos")]
+pub const RELOAD_COMMAND: &str = "sudo launchctl bootout system/io.github.reka18.aule; sudo launchctl bootstrap system /Library/LaunchDaemons/io.github.reka18.aule.plist";
+#[cfg(not(target_os = "macos"))]
+pub const RELOAD_COMMAND: &str = "sudo systemctl restart aule";
 
 /// The command that starts aulë now and at every boot, for messages.
 #[cfg(target_os = "macos")]
@@ -359,6 +364,11 @@ pub fn stable_path(exe: &Path) -> PathBuf {
 /// Only plain absolute paths are taken (letters, digits, `/._+-@`), so
 /// nothing in them needs quoting in a unit file or escaping in XML.
 pub fn render(template: &str, exe: &Path) -> std::io::Result<String> {
+    Ok(template.replace(TEMPLATE_BINARY, plain_path(exe)?))
+}
+
+/// `exe` as text, if it is a plain absolute path.
+fn plain_path(exe: &Path) -> std::io::Result<&str> {
     let p = exe.to_str().unwrap_or_default();
     let plain = p.starts_with('/')
         && p.chars()
@@ -370,7 +380,105 @@ pub fn render(template: &str, exe: &Path) -> std::io::Result<String> {
             exe.display()
         )));
     }
-    Ok(template.replace(TEMPLATE_BINARY, p))
+    Ok(p)
+}
+
+/// `text` (a systemd unit or a launchd plist) with the program `from`
+/// replaced by `to`: on `ExecStart=` lines and in `<string>` elements,
+/// where it is the whole program path. Everything else, such as the
+/// admin's own settings, stays. `None` if `from` isn't there to replace.
+#[must_use]
+pub fn repoint_text(text: &str, from: &str, to: &str) -> Option<String> {
+    let element = format!("<string>{from}</string>");
+    let mut found = false;
+    let lines: Vec<String> = text
+        .split_inclusive('\n')
+        .map(|line| {
+            if let Some(rest) = line
+                .strip_prefix("ExecStart=")
+                .and_then(|l| l.strip_prefix(from))
+                .filter(|rest| rest.starts_with([' ', '\t', '\n', '\r']) || rest.is_empty())
+            {
+                found = true;
+                format!("ExecStart={to}{rest}")
+            } else if line.contains(&element) {
+                found = true;
+                line.replace(&element, &format!("<string>{to}</string>"))
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect();
+    found.then(|| lines.concat())
+}
+
+/// Points the installed service at `to` in place of `from`. The definition
+/// at [`DEFINITION`] is edited where it names `from`; if it doesn't (the
+/// service was loaded from elsewhere, like the .deb's unit), a fresh one
+/// for `to` is written there. The old file is first copied into
+/// `backup_dir`, and that copy's path returned. The running service isn't
+/// touched: [`reload`] does that.
+pub fn repoint(from: &Path, to: &Path, backup_dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    #[cfg(target_os = "macos")]
+    let template = LAUNCHD_PLIST;
+    #[cfg(not(target_os = "macos"))]
+    let template = SYSTEMD_UNIT;
+    let to_text = plain_path(to)?;
+    let definition = Path::new(DEFINITION);
+    let old = match std::fs::read_to_string(definition) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let new = old
+        .as_deref()
+        .and_then(|t| repoint_text(t, &from.to_string_lossy(), to_text))
+        .map_or_else(|| render(template, to), Ok)?;
+    let backup = match &old {
+        Some(old) => {
+            let name = definition.file_name().unwrap_or_default().to_string_lossy();
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let backup = backup_dir.join(format!("{name}.bak-{secs}"));
+            write_root_file(&backup, old)?;
+            Some(backup)
+        }
+        None => None,
+    };
+    write_root_file(definition, &new)?;
+    #[cfg(not(target_os = "macos"))]
+    run("systemctl", &["daemon-reload"])?;
+    Ok(backup)
+}
+
+/// Starts the service on a definition that was just changed. `active`:
+/// it is running now. Running jobs finish first, and this waits for them.
+#[cfg(not(target_os = "macos"))]
+pub fn reload(active: bool) -> std::io::Result<()> {
+    // `repoint` and `install` already ran daemon-reload.
+    start(active)
+}
+
+/// launchd keeps the definition it loaded, so the job is booted out (aulë
+/// drains and exits) and bootstrapped again from the file.
+#[cfg(target_os = "macos")]
+pub fn reload(_active: bool) -> std::io::Result<()> {
+    let target = format!("system/{LABEL}");
+    if succeeds("launchctl", &["print", &target]) {
+        // bootout can return before aulë has finished draining, with an
+        // "in progress" error: whether it is gone is checked below.
+        let _ = Command::new("launchctl")
+            .args(["bootout", &target])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        while succeeds("launchctl", &["print", &target]) {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    }
+    run("launchctl", &["enable", &target])?;
+    run("launchctl", &["bootstrap", "system", PLIST])
 }
 
 /// Why someone other than root could change what the service runs as
@@ -929,5 +1037,33 @@ mod tests {
         assert_eq!(parse_etime(""), None);
         assert_eq!(parse_etime("abc"), None);
         assert_eq!(parse_etime("1:2:3:4"), None);
+    }
+    #[test]
+    fn a_definition_is_pointed_at_another_binary_and_keeps_its_other_lines() {
+        let old = "/opt/homebrew/opt/aule/bin/aule";
+        let new = "/usr/local/bin/aule";
+        // Both shipped definitions, with an admin's own line added.
+        for template in [SYSTEMD_UNIT, LAUNCHD_PLIST] {
+            let mine = render(template, Path::new(old))
+                .unwrap()
+                .replace("[Service]\n", "[Service]\nEnvironment=MINE=1\n")
+                .replace("<dict>\n", "<dict>\n  <!-- mine -->\n");
+            let moved = repoint_text(&mine, old, new).unwrap();
+            assert_eq!(moved, mine.replace(old, new));
+            assert!(!moved.contains(old));
+            assert!(
+                repoint_text(&moved, old, new).is_none(),
+                "nothing left to move"
+            );
+        }
+        // Only the whole program path: not a longer path, not another key.
+        let unit = "ExecStart=/opt/aule-old run\nExecStartPre=/opt/aule check\nWorkingDirectory=/opt/aule\n";
+        assert!(repoint_text(unit, "/opt/aule", "/x").is_none());
+        assert_eq!(
+            repoint_text("ExecStart=/opt/aule\n", "/opt/aule", "/x").as_deref(),
+            Some("ExecStart=/x\n")
+        );
+        let plist = "<string>/opt/aule/extra</string>\n";
+        assert!(repoint_text(plist, "/opt/aule", "/x").is_none());
     }
 }

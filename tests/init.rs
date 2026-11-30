@@ -78,6 +78,8 @@ struct FakeHost {
     service: Service,
     created: RefCell<Vec<String>>,
     started: RefCell<Vec<bool>>,
+    /// The binary running init.
+    exe: PathBuf,
     /// Why the binary isn't root-only, if it isn't.
     binary_warning: Option<String>,
     installed: RefCell<Vec<PathBuf>>,
@@ -88,6 +90,10 @@ struct FakeHost {
     /// Why a copy would be no safer, if it wouldn't be.
     copy_blocked: Option<String>,
     copies: RefCell<u32>,
+    /// Each re-pointing of the service: from, to.
+    repointed: RefCell<Vec<(PathBuf, PathBuf)>>,
+    /// Each start through a reload: whether the service was running.
+    reloaded: RefCell<Vec<bool>>,
     /// The running service was started before its binary was replaced.
     runs_old_binary: bool,
     /// Where the root-owned copy goes on this fake machine.
@@ -103,12 +109,15 @@ impl FakeHost {
             service: Service::Inactive,
             created: RefCell::default(),
             started: RefCell::default(),
+            exe: PathBuf::from("/opt/homebrew/opt/aule/bin/aule"),
             binary_warning: None,
             installed: RefCell::default(),
             copy_is_current: false,
             copy_fails: None,
             copy_blocked: None,
             copies: RefCell::default(),
+            repointed: RefCell::default(),
+            reloaded: RefCell::default(),
             runs_old_binary: false,
             copy_path: PathBuf::from("/usr/local/bin/aule"),
             env: FakeEnv::default(),
@@ -209,13 +218,25 @@ impl Host for FakeHost {
         self.service
     }
     fn service_binary(&self) -> std::io::Result<(PathBuf, Option<String>)> {
-        Ok((
-            PathBuf::from("/opt/homebrew/opt/aule/bin/aule"),
-            self.binary_warning.clone(),
-        ))
+        Ok((self.exe.clone(), self.binary_warning.clone()))
     }
     fn install_service(&self, exe: &Path) -> std::io::Result<()> {
         self.installed.borrow_mut().push(exe.to_path_buf());
+        Ok(())
+    }
+    fn repoint_service(
+        &self,
+        from: &Path,
+        to: &Path,
+        backup_dir: &Path,
+    ) -> std::io::Result<Option<PathBuf>> {
+        self.repointed
+            .borrow_mut()
+            .push((from.to_path_buf(), to.to_path_buf()));
+        Ok(Some(backup_dir.join("aule.service.bak-1")))
+    }
+    fn reload_service(&self, active: bool) -> std::io::Result<()> {
+        self.reloaded.borrow_mut().push(active);
         Ok(())
     }
     fn runs_old_binary(&self) -> bool {
@@ -725,8 +746,10 @@ async fn without_a_service_it_installs_one_for_this_binary_then_starts_it() {
 fn host_with_service(dir: &Path, service: Service, why: Option<&str>) -> FakeHost {
     let bin = dir.join("aule");
     std::fs::write(&bin, "aule").unwrap();
+    // init runs from the binary the service runs.
     FakeHost {
         service,
+        exe: bin.clone(),
         env: FakeEnv {
             service_binary: Some((bin, why.map(str::to_owned))),
         },
@@ -735,16 +758,17 @@ fn host_with_service(dir: &Path, service: Service, why: Option<&str>) -> FakeHos
 }
 
 #[tokio::test]
-async fn a_service_binary_others_can_change_isn_t_restarted_without_a_yes() {
+async fn a_service_binary_others_can_change_fails_the_check_and_isn_t_restarted() {
     let gh = github().await;
     // Restarting a running service, and starting an installed one.
     for (active, why, answer, restarted) in [
         (true, None, "<default>", true),
+        // A failed check: not even on a yes.
         (true, Some("/x belongs to ray"), "<default>", false),
-        (true, Some("/x belongs to ray"), "y", true),
+        (true, Some("/x belongs to ray"), "y", false),
         (false, None, "<default>", true),
         (false, Some("/x belongs to ray"), "<default>", false),
-        (false, Some("/x belongs to ray"), "y", true),
+        (false, Some("/x belongs to ray"), "y", false),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let service = if active {
@@ -1092,25 +1116,190 @@ fn homebrew_host_with_service(bin: &Path) -> FakeHost {
 }
 
 #[tokio::test]
-async fn a_service_that_runs_another_binary_gets_no_offer_of_a_copy() {
+async fn a_service_that_runs_homebrew_s_binary_is_pointed_at_the_copy() {
     let gh = github().await;
     let dir = tempfile::tempdir().unwrap();
-    let bin = dir.path().join("aule");
-    std::fs::write(&bin, "aule").unwrap();
-    // Even with the copy already there: this service doesn't run it.
-    for copy_is_current in [false, true] {
+    let cfg = config_with_a_pool(dir.path(), &gh).await;
+    let brew = PathBuf::from("/opt/homebrew/opt/aule/bin/aule");
+    let copy = PathBuf::from("/usr/local/bin/aule");
+
+    // Repair: one question for the copy and the move, then the summary.
+    let host = homebrew_host_with_service(&brew);
+    let mut s = Script::new(&["<default>", "<default>"]);
+    init::repair(&mut s, &host, &cfg).await.unwrap();
+    let log = s.text();
+    assert!(
+        log.contains("at /usr/local/bin/aule, and point the service at it?"),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!(
+            "  • point the service at /usr/local/bin/aule (it runs {} now; the old definition is kept in {})",
+            brew.display(),
+            dir.path().display()
+        )),
+        "{log}"
+    );
+    assert_eq!(*host.copies.borrow(), 1, "{log}");
+    assert_eq!(
+        *host.repointed.borrow(),
+        [(brew.clone(), copy.clone())],
+        "{log}"
+    );
+    assert!(
+        log.contains("✓ the service's definition now runs /usr/local/bin/aule"),
+        "{log}"
+    );
+    assert!(
+        log.contains("aule.service.bak-1"),
+        "the backup is named: {log}"
+    );
+
+    // The copy is already there: only the move is asked about.
+    let host = FakeHost {
+        copy_is_current: true,
+        ..homebrew_host_with_service(&brew)
+    };
+    let mut s = Script::new(&["<default>", "<default>"]);
+    init::repair(&mut s, &host, &cfg).await.unwrap();
+    let log = s.text();
+    assert!(
+        log.contains("? Point the service at /usr/local/bin/aule?"),
+        "{log}"
+    );
+    assert_eq!(*host.copies.borrow(), 0, "{log}");
+    assert_eq!(
+        *host.repointed.borrow(),
+        [(brew.clone(), copy.clone())],
+        "{log}"
+    );
+
+    // Declined, or the summary declined: nothing is moved.
+    for answers in [&["n"][..], &["y", "n"][..]] {
+        let host = homebrew_host_with_service(&brew);
+        let mut s = Script::new(answers);
+        let _ = init::repair(&mut s, &host, &cfg).await;
+        assert!(host.repointed.borrow().is_empty(), "{}", s.text());
+        assert_eq!(*host.copies.borrow(), 0, "{}", s.text());
+    }
+
+    // Adding a pool moves it too, in the same summary.
+    let host = homebrew_host_with_service(&brew);
+    let mut answers = vec!["0", "<default>"];
+    answers.extend(happy("<default>"));
+    answers[6] = "<default>"; // a pool name that isn't taken
+    let mut s = Script::new(&answers);
+    let _ = init::run(&mut s, &host, &cfg, Some(&gh.uri())).await;
+    let log = s.text();
+    assert!(
+        log.contains("  • point the service at /usr/local/bin/aule"),
+        "{log}"
+    );
+    assert_eq!(*host.repointed.borrow(), [(brew, copy)], "{log}");
+}
+
+#[tokio::test]
+async fn a_moved_service_is_started_through_a_reload() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config_with_a_pool(dir.path(), &gh).await;
+    // Only root can change either binary; the service runs the other one.
+    let (old, new) = (dir.path().join("old/aule"), dir.path().join("new/aule"));
+    for f in [&old, &new] {
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, "aule").unwrap();
+    }
+    for (service, declined) in [
+        (Service::Active, false),
+        (Service::Inactive, false),
+        (Service::Active, true),
+    ] {
         let host = FakeHost {
-            copy_is_current,
-            ..homebrew_host_with_service(&bin)
+            service,
+            exe: new.clone(),
+            env: FakeEnv {
+                service_binary: Some((old.clone(), None)),
+            },
+            ..FakeHost::new()
         };
-        let cfg = dir.path().join(format!("{copy_is_current}.toml"));
-        let mut s = Script::new(&happy("<default>"));
-        init::run(&mut s, &host, &cfg, Some(&gh.uri()))
-            .await
-            .unwrap();
+        // Point it here, the summary, the restart.
+        let last = if declined { "n" } else { "<default>" };
+        let mut s = Script::new(&["<default>", "<default>", last]);
+        init::repair(&mut s, &host, &cfg).await.unwrap();
         let log = s.text();
-        assert!(!log.contains("a copy"), "{log}");
+        assert!(log.contains("? Point the service at this aulë?"), "{log}");
+        assert_eq!(
+            *host.repointed.borrow(),
+            [(old.clone(), new.clone())],
+            "{log}"
+        );
         assert_eq!(*host.copies.borrow(), 0, "{log}");
+        assert!(
+            host.started.borrow().is_empty(),
+            "never a plain restart: {log}"
+        );
+        if declined {
+            assert!(host.reloaded.borrow().is_empty(), "{log}");
+            assert!(
+                log.contains(&format!(
+                    "aulë keeps running the old binary until it restarts: {}",
+                    aule::service::RELOAD_COMMAND
+                )),
+                "{log}"
+            );
+        } else {
+            assert_eq!(
+                *host.reloaded.borrow(),
+                [service == Service::Active],
+                "{log}"
+            );
+        }
+    }
+
+    // Declining the move leaves it, and repair says so.
+    let host = FakeHost {
+        service: Service::Active,
+        exe: new.clone(),
+        env: FakeEnv {
+            service_binary: Some((old.clone(), None)),
+        },
+        ..FakeHost::new()
+    };
+    let mut s = Script::new(&["n"]);
+    init::repair(&mut s, &host, &cfg).await.unwrap();
+    assert!(host.repointed.borrow().is_empty(), "{}", s.text());
+    assert!(
+        !s.text().contains("Nothing needed changing"),
+        "{}",
+        s.text()
+    );
+}
+
+#[tokio::test]
+async fn a_service_started_through_a_wrapper_is_not_moved() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config_with_a_pool(dir.path(), &gh).await;
+    let nice = dir.path().join("nice");
+    std::fs::write(&nice, "nice").unwrap();
+    // From a root-only aule and from Homebrew's: no offer either way.
+    for host in [
+        FakeHost {
+            service: Service::Active,
+            env: FakeEnv {
+                service_binary: Some((nice.clone(), None)),
+            },
+            ..FakeHost::new()
+        },
+        homebrew_host_with_service(&nice),
+    ] {
+        let mut s = Script::new(&[]);
+        init::repair(&mut s, &host, &cfg).await.unwrap();
+        let log = s.text();
+        assert!(!log.contains("? "), "{log}");
+        assert!(host.repointed.borrow().is_empty(), "{log}");
+        assert_eq!(*host.copies.borrow(), 0, "{log}");
+        assert!(log.contains(doctor::UNVERIFIED), "{log}");
     }
 }
 

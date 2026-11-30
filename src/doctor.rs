@@ -270,16 +270,25 @@ fn service_check(env: &dyn Env) -> Check {
             );
         }
     }
-    // A warning for now: `aule init` can't yet move the service to another
-    // binary, and it won't start aulë after a failed check.
+    // A failure: whoever can change that file runs as root at the next
+    // start. `aule init --repair` moves a service that runs aule by its
+    // full path to a copy only root can change.
     if let Some(why) = env.not_root_only(&bin) {
-        return check(
-            Status::Warn,
-            what,
-            format!(
-                "the service runs {shown} as root, but {why}: {ROOT_RISK}. Don't copy that file. Install a build you trust where only root can \
-                 change it, and point the service at that"
+        let named_aule = bin.file_name() == Some(std::ffi::OsStr::new("aule"));
+        let fix = match env.current_exe() {
+            Ok(exe) if named_aule => format!(
+                "`sudo {} init --repair` offers a copy only root can change and points the \
+                 service at it. Don't copy that file by hand unless you trust it",
+                sh_quote(&exe)
             ),
+            _ => "Don't copy that file. Install a build you trust where only root can change \
+                  it, and point the service at that"
+                .to_owned(),
+        };
+        return check(
+            Status::Fail,
+            what,
+            format!("the service runs {shown} as root, but {why}: {ROOT_RISK}. {fix}"),
         );
     }
     // A wrapper (nice, env, a shell) starts aulë: its own file says nothing
@@ -1264,14 +1273,20 @@ mod tests {
         );
         assert_eq!(sh_quote(Path::new("/a/it's")), "'/a/it'\\''s'");
 
-        // Someone else can change it: a warning whatever its contents,
-        // and no command that would copy the suspect file.
+        // Someone else can change it: a failure whatever its contents.
+        // The fix is init --repair, by this aule's full path, and no
+        // command that would copy the suspect file.
         for exe in [&bin, &newer] {
             let c = service(&bin, exe, Some("/x belongs to ray"));
-            assert_eq!(c.status, Status::Warn, "{c}");
+            assert_eq!(c.status, Status::Fail, "{c}");
             assert!(c.detail.contains("/x belongs to ray"), "{c}");
             assert!(c.detail.contains(ROOT_RISK), "{c}");
             assert!(!c.detail.contains("sudo install"), "{c}");
+            assert!(
+                c.detail
+                    .contains(&format!("`sudo {} init --repair`", exe.display())),
+                "{c}"
+            );
         }
     }
 
@@ -1287,10 +1302,12 @@ mod tests {
         assert!(c.detail.contains(UNVERIFIED), "{c}");
         assert!(!c.detail.contains("sudo install"), "{c}");
         // Whatever the service starts is still checked for who can change it.
+        // init doesn't move a wrapper, so --repair isn't the advice.
         let c = service(&nice, &exe, Some("/x belongs to ray"));
-        assert_eq!(c.status, Status::Warn, "{c}");
+        assert_eq!(c.status, Status::Fail, "{c}");
         assert!(c.detail.contains(ROOT_RISK), "{c}");
         assert!(!c.detail.contains("sudo install"), "{c}");
+        assert!(!c.detail.contains("init --repair"), "{c}");
     }
 
     #[test]
