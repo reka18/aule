@@ -555,5 +555,15 @@ mod tests {
         std::os::unix::fs::symlink(dir.path().join("a"), dir.path().join("b")).unwrap();
         assert!(not_root_only(&dir.path().join("a/aule")).is_some());
         let _ = through;
+        // A root-owned link is followed: /proc/self leads to /proc/<pid>,
+        // which belongs to the tester.
+        #[cfg(target_os = "linux")]
+        if !nix::unistd::geteuid().is_root() {
+            let why = not_root_only(Path::new("/proc/self")).unwrap();
+            assert!(
+                why.starts_with("/proc/") && why.contains("belongs to"),
+                "{why}"
+            );
+        }
     }
 }

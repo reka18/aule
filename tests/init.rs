@@ -79,6 +79,7 @@ struct FakeHost {
     /// Why the binary isn't root-only, if it isn't.
     binary_warning: Option<String>,
     installed: RefCell<Vec<PathBuf>>,
+    env: FakeEnv,
 }
 
 impl FakeHost {
@@ -91,6 +92,7 @@ impl FakeHost {
             started: RefCell::default(),
             binary_warning: None,
             installed: RefCell::default(),
+            env: FakeEnv::default(),
         }
     }
 }
@@ -131,7 +133,11 @@ impl UserDb for FakeUsers {
 }
 
 /// A machine with the fake accounts where every tool is installed.
-struct FakeEnv;
+#[derive(Default)]
+struct FakeEnv {
+    /// The binary the fake service runs, and why it isn't root-only, if it isn't.
+    service_binary: Option<(PathBuf, Option<String>)>,
+}
 
 impl doctor::Env for FakeEnv {
     fn users(&self) -> &dyn UserDb {
@@ -140,9 +146,20 @@ impl doctor::Env for FakeEnv {
     fn find_tool(&self, tool: &str, _path: &str) -> Option<PathBuf> {
         Some(Path::new("/fake/bin").join(tool))
     }
-    // No service on the fake machine: don't look at the real one's.
+    // The fake machine's service, never the real one's.
     fn service_binary(&self) -> Result<Option<PathBuf>, String> {
-        Ok(None)
+        Ok(self.service_binary.as_ref().map(|(bin, _)| bin.clone()))
+    }
+    fn current_exe(&self) -> std::io::Result<PathBuf> {
+        match &self.service_binary {
+            Some((bin, _)) => Ok(bin.clone()),
+            None => Err(std::io::Error::other("no service in this test")),
+        }
+    }
+    fn not_root_only(&self, _exe: &Path) -> Option<String> {
+        self.service_binary
+            .as_ref()
+            .and_then(|(_, why)| why.clone())
     }
 }
 
@@ -154,7 +171,7 @@ impl Host for FakeHost {
         FakeUsers.lookup(name)
     }
     fn doctor_env(&self) -> &dyn doctor::Env {
-        &FakeEnv
+        &self.env
     }
     fn privileged(&self, u: &JobUser) -> Option<String> {
         (u.name == "admin-person").then(|| "it is in group sudo".into())
@@ -659,6 +676,78 @@ async fn without_a_service_it_installs_one_for_this_binary_then_starts_it() {
     );
     assert_eq!(*host.started.borrow(), [false], "{log}");
     assert!(log.contains("✓ installed the service"), "{log}");
+    // Not "the service isn't installed" just before the offer to install it.
+    assert!(!log.contains(doctor::SERVICE_BINARY), "{log}");
+}
+
+/// A running service whose binary is the file at the returned path.
+fn host_with_service(dir: &Path, why: Option<&str>) -> FakeHost {
+    let bin = dir.join("aule");
+    std::fs::write(&bin, "aule").unwrap();
+    FakeHost {
+        service: Service::Active,
+        env: FakeEnv {
+            service_binary: Some((bin, why.map(str::to_owned))),
+        },
+        ..FakeHost::new()
+    }
+}
+
+#[tokio::test]
+async fn a_service_binary_others_can_change_isn_t_restarted_without_a_yes() {
+    let gh = github().await;
+    for (why, answer, restarted) in [
+        (None, "<default>", true),
+        (Some("/x belongs to ray"), "<default>", false),
+        (Some("/x belongs to ray"), "y", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let host = host_with_service(dir.path(), why);
+        let mut s = Script::new(&happy(answer));
+        init::run(
+            &mut s,
+            &host,
+            &dir.path().join("aule.toml"),
+            Some(&gh.uri()),
+        )
+        .await
+        .unwrap();
+        let log = s.text();
+        assert_eq!(
+            !host.started.borrow().is_empty(),
+            restarted,
+            "{why:?} {answer}: {log}"
+        );
+        assert!(log.contains(doctor::SERVICE_BINARY), "{log}");
+        assert_eq!(log.contains(doctor::ROOT_RISK), why.is_some(), "{log}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_service_check_is_shown_even_when_no_service_file_is_found() {
+    // systemd can still have a unit loaded after its file is deleted.
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let host = FakeHost {
+        service: Service::NotInstalled,
+        env: FakeEnv {
+            service_binary: Some((dir.path().join("gone/aule"), None)),
+        },
+        ..FakeHost::new()
+    };
+    let mut s = Script::new(&happy("<default>"));
+    init::run(
+        &mut s,
+        &host,
+        &dir.path().join("aule.toml"),
+        Some(&gh.uri()),
+    )
+    .await
+    .unwrap();
+    let log = s.text();
+    assert!(log.contains("✗ service binary"), "{log}");
+    assert!(log.contains("Fix the failed checks"), "{log}");
+    assert!(host.installed.borrow().is_empty(), "{log}");
 }
 
 #[tokio::test]

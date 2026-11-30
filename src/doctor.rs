@@ -207,6 +207,9 @@ pub async fn run(config_path: &Path, pool: Option<&str>, env: &dyn Env) -> Vec<C
 
 /// The name of the check on the binary the service runs.
 pub const SERVICE_BINARY: &str = "service binary";
+/// In that check's detail when someone other than root could change the
+/// binary. `aule init` then doesn't default to starting the service.
+pub const ROOT_RISK: &str = "whoever can change it gets root";
 
 /// The binary the service runs (SPEC §6). It runs as root, so doctor says
 /// if anyone else could change it. It also warns if it isn't this binary:
@@ -232,10 +235,14 @@ fn service_check(env: &dyn Env) -> Check {
     };
     let shown = bin.display();
     if !bin.is_absolute() {
+        // systemd looks a bare name up itself when it starts the service.
         return check(
-            Status::Fail,
+            Status::Warn,
             what,
-            format!("the service runs {shown}, which isn't an absolute path"),
+            format!(
+                "the service starts {shown} by name, so doctor can't tell which aule it runs \
+                 or whether only root can change it; put the full path in its definition"
+            ),
         );
     }
     match std::fs::metadata(&bin) {
@@ -252,6 +259,18 @@ fn service_check(env: &dyn Env) -> Check {
             );
         }
     }
+    // A warning for now: `aule init` can't yet move the service to another
+    // binary, and it won't start aulë after a failed check.
+    if let Some(why) = env.not_root_only(&bin) {
+        return check(
+            Status::Warn,
+            what,
+            format!(
+                "the service runs {shown} as root, but {why}: {ROOT_RISK}. Don't copy that file. Install a build you trust where only root can \
+                 change it, and point the service at that"
+            ),
+        );
+    }
     // A wrapper (nice, env, a shell) starts aulë: its own file says nothing
     // about aulë's, and no fix below may name it as a place to install to.
     if bin.file_name() != Some(std::ffi::OsStr::new("aule")) {
@@ -260,23 +279,18 @@ fn service_check(env: &dyn Env) -> Check {
             what,
             format!(
                 "the service starts {shown}, not aule directly, so doctor can't tell which \
-                 aule it runs or whether only root can change it"
+                 aule it runs"
             ),
         );
     }
-    // A warning for now: `aule init` can't yet move the service to another
-    // binary, and it won't start aulë after a failed check.
-    if let Some(why) = env.not_root_only(&bin) {
-        return check(
-            Status::Warn,
-            what,
-            format!(
-                "the service runs {shown} as root, but {why}: whoever can change it gets \
-                 root. Don't copy that file. Install a build you trust where only root can \
-                 change it, and point the service at that"
-            ),
-        );
-    }
+    same_as_this_check(env, &bin)
+}
+
+/// Whether the service's binary `bin`, which only root can change, is the
+/// one running doctor.
+fn same_as_this_check(env: &dyn Env, bin: &Path) -> Check {
+    let what = SERVICE_BINARY;
+    let shown = bin.display();
     let exe = match env.current_exe().and_then(std::fs::canonicalize) {
         Ok(e) => e,
         Err(e) => {
@@ -287,14 +301,14 @@ fn service_check(env: &dyn Env) -> Check {
             );
         }
     };
-    if std::fs::canonicalize(&bin).is_ok_and(|real| real == exe) {
+    if std::fs::canonicalize(bin).is_ok_and(|real| real == exe) {
         return check(
             Status::Pass,
             what,
             format!("{shown}, only root can change it"),
         );
     }
-    match same_contents(&bin, &exe) {
+    match same_contents(bin, &exe) {
         Ok(true) => check(
             Status::Pass,
             what,
@@ -1144,7 +1158,7 @@ mod tests {
             let c = service(&bin, exe, Some("/x belongs to ray"));
             assert_eq!(c.status, Status::Warn, "{c}");
             assert!(c.detail.contains("/x belongs to ray"), "{c}");
-            assert!(c.detail.contains("gets root"), "{c}");
+            assert!(c.detail.contains(ROOT_RISK), "{c}");
             assert!(!c.detail.contains("sudo install"), "{c}");
         }
     }
@@ -1158,6 +1172,11 @@ mod tests {
         let c = service(&nice, &exe, None);
         assert_eq!(c.status, Status::Warn, "{c}");
         assert!(c.detail.contains("not aule directly"), "{c}");
+        assert!(!c.detail.contains("sudo install"), "{c}");
+        // Whatever the service starts is still checked for who can change it.
+        let c = service(&nice, &exe, Some("/x belongs to ray"));
+        assert_eq!(c.status, Status::Warn, "{c}");
+        assert!(c.detail.contains(ROOT_RISK), "{c}");
         assert!(!c.detail.contains("sudo install"), "{c}");
     }
 
@@ -1175,9 +1194,10 @@ mod tests {
             assert_eq!(c.status, Status::Fail, "{c}");
             assert!(c.detail.contains("isn't a file"), "{c}");
         }
-        let c = service(Path::new("bin/aule"), &exe, None);
-        assert_eq!(c.status, Status::Fail, "{c}");
-        assert!(c.detail.contains("isn't an absolute path"), "{c}");
+        // A bare name is a unit systemd can start: not a failure.
+        let c = service(Path::new("aule"), &exe, None);
+        assert_eq!(c.status, Status::Warn, "{c}");
+        assert!(c.detail.contains("by name"), "{c}");
     }
 
     #[test]
