@@ -329,12 +329,9 @@ fn same_as_this_check(env: &dyn Env, bin: &Path) -> Check {
                 what,
                 format!(
                     "the service runs {shown}, which differs from this aule ({this}). If this \
-                     one is newer{caution}: sudo install -o root -m 755 {from} {to}, then \
-                     {restart}",
+                     one is newer{caution}: {fix}",
                     this = exe.display(),
-                    from = sh_quote(&exe),
-                    to = sh_quote(bin),
-                    restart = crate::service::RESTART_COMMAND
+                    fix = differs_fix(&exe, bin, !caution.is_empty()),
                 ),
             )
         }
@@ -361,6 +358,23 @@ fn sh_quote(path: &Path) -> String {
 }
 
 /// Whether two files hold the same bytes.
+/// The command that puts this aule (`exe`) where the service runs it
+/// (`bin`). When that is init's root-owned copy and this aule isn't root's
+/// alone (a Homebrew install after an upgrade), `init --repair` does it and
+/// restarts; otherwise a plain copy.
+fn differs_fix(exe: &Path, bin: &Path, exe_changeable: bool) -> String {
+    if exe_changeable && bin == Path::new(crate::service::ROOT_COPY) {
+        format!("sudo {} init --repair", sh_quote(exe))
+    } else {
+        format!(
+            "sudo install -o root -m 755 {} {}, then {}",
+            sh_quote(exe),
+            sh_quote(bin),
+            crate::service::RESTART_COMMAND
+        )
+    }
+}
+
 fn same_contents(a: &Path, b: &Path) -> std::io::Result<bool> {
     use sha2::{Digest, Sha256};
     let hash = |p: &Path| -> std::io::Result<_> {
@@ -1867,5 +1881,24 @@ mod tests {
     fn finds_tools_on_a_path() {
         assert!(find_in_path("sh", "/nonexistent:/bin:/usr/bin").is_some());
         assert!(find_in_path("definitely-not-a-tool-xyz", "/bin:/usr/bin").is_none());
+    }
+    #[test]
+    fn a_stale_root_owned_copy_is_fixed_with_init_repair() {
+        let brew = Path::new("/opt/homebrew/Cellar/aule/0.1.2/bin/aule");
+        let copy = Path::new(crate::service::ROOT_COPY);
+        assert_eq!(
+            differs_fix(brew, copy, true),
+            "sudo /opt/homebrew/Cellar/aule/0.1.2/bin/aule init --repair"
+        );
+        // A root-only build, or a service that runs something else: init
+        // wouldn't copy it, so the copy command is given.
+        for (exe, bin, changeable) in [
+            (Path::new("/usr/bin/aule"), copy, false),
+            (brew, Path::new("/usr/bin/aule"), true),
+        ] {
+            let fix = differs_fix(exe, bin, changeable);
+            assert!(fix.starts_with("sudo install -o root -m 755 "), "{fix}");
+            assert!(fix.contains(crate::service::RESTART_COMMAND), "{fix}");
+        }
     }
 }

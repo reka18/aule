@@ -32,12 +32,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Add a pool of runners to this machine, step by step (run with sudo).
+    /// Set this machine up step by step: add a pool of runners, or check
+    /// and repair the setup (run with sudo).
     Init {
         /// Read the GitHub token from this file instead of asking for it.
         /// The wizard saves its own copy under /etc/aule/secrets.
         #[arg(long)]
         token_file: Option<PathBuf>,
+        /// Check this host's setup and fix what it can, without adding a pool.
+        #[arg(long, conflicts_with = "token_file")]
+        repair: bool,
     },
     /// Run the daemon in the foreground (what the service runs).
     Run,
@@ -72,7 +76,9 @@ enum Command {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Command::Init { token_file } => init(&cli.config, token_file.as_deref()).await,
+        Command::Init { token_file, repair } => {
+            init(&cli.config, token_file.as_deref(), repair).await
+        }
         Command::Run => run(&cli.config).await,
         Command::Status { json } => status(&cli.config, json).await,
         Command::Doctor { pool } => doctor_cmd(&cli.config, pool.as_deref()).await,
@@ -83,7 +89,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn init(config: &Path, token_file: Option<&Path>) -> ExitCode {
+async fn init(config: &Path, token_file: Option<&Path>, repair: bool) -> ExitCode {
     let token = match token_file.map(std::fs::read_to_string).transpose() {
         Ok(t) => t.map(|t| t.trim().to_owned()),
         Err(e) => {
@@ -92,7 +98,12 @@ async fn init(config: &Path, token_file: Option<&Path>) -> ExitCode {
         }
     };
     let (mut prompt, host) = (aule::init::Terminal, aule::init::System);
-    match aule::init::run_with_token(&mut prompt, &host, config, None, token).await {
+    let done = if repair {
+        aule::init::repair(&mut prompt, &host, config).await
+    } else {
+        aule::init::run_with_token(&mut prompt, &host, config, None, token).await
+    };
+    match done {
         Ok(done) if done.doctor_failures == 0 => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
         Err(e) => {
