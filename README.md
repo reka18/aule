@@ -27,7 +27,7 @@ With Homebrew, on macOS or Linux:
 
 ```sh
 brew install reka18/tap/aule
-sudo "$(brew --prefix)/opt/aule/bin/aule" init   # adds a pool, installs the service, starts aulë
+sudo "$(brew --prefix)/opt/aule/bin/aule" init   # sets up the machine, adds a pool, starts aulë
 ```
 
 With apt, on Debian or Ubuntu (amd64 or arm64), from [reka18/apt](https://github.com/reka18/apt):
@@ -52,11 +52,34 @@ sudo aule init                     # step-by-step: adds a pool, then starts aul�
 aule status                        # as root, or as a member of group `aule`
 ```
 
-`aule init` asks where the runners should register (an organization or one repository) and checks your token against GitHub straight away. If another pool already has a working token for the same organization or repository, it offers that one and asks for none. If the token can't manage runners, it says which permission is missing. It then asks for a pool name, labels, the number of slots, the job user (and creates it), whether jobs need Docker or Git LFS, and which caches to keep. For Git LFS it also sets the LFS filter in git's system config if it is missing, which Homebrew's git-lfs doesn't do on its own. Before changing anything it shows exactly what it will write. It finishes by running `aule doctor` on the new pool and starting aulë. If aulë isn't installed as a service yet (installed with `cargo` or `brew` rather than `install.sh` or `apt`), it offers to write the systemd unit or launchd plist for the binary it runs from. If anyone but root could change that binary, as with a Homebrew install, it first offers to install a copy that only root can change at `/usr/local/bin/aule`, and the service runs the copy. Run it again to add another pool.
+### What `aule init` does
 
-`sudo aule init --repair` checks the setup of a host that already has pools and fixes what it can, without adding a pool; on a healthy host it changes nothing. After `brew upgrade aule`, run `sudo "$(brew --prefix)/opt/aule/bin/aule" init --repair` (plain `sudo aule` may find the old copy): it brings the copy in `/usr/local/bin` up to date and offers to restart aulë. If the service still runs Homebrew's binary, or another aulë than the one you ran, it offers to point the service at the right one and keeps the old service definition in `/etc/aule`.
+`sudo aule init` is the one setup command. It takes a fresh machine to running runners, and you run it again to add another pool. It asks its questions first, shows a summary of everything it will change, and changes nothing until you confirm.
+
+- **The binary the service runs.** aulë's service runs as root, so nobody but root should be able to change its binary. A Homebrew install belongs to you, so init offers to install a copy that only root can change at `/usr/local/bin/aule`, and the service runs the copy.
+- **The token.** It asks where the runners should register (an organization or one repository) and checks your token against GitHub straight away. If the token can't manage runners, it says which permission is missing. If another pool already has a working token for the same organization or repository, it offers that one and asks for none.
+- **The pool.** A name, labels, the number of slots, the job user (which it creates), whether jobs need Docker or Git LFS, and which caches to keep.
+- **Git LFS.** For a pool whose jobs use it, init sets the LFS filter in git's system config if it is missing. Homebrew's git-lfs doesn't do that on its own, and without it `git lfs pull` leaves pointer files in the checkout.
+- **The service.** If aulë isn't installed as a service yet (installed with `cargo` or `brew` rather than `install.sh` or `apt`), it writes the systemd unit or launchd plist. If an installed service runs another binary than it should, it offers to point it at the right one and keeps the old definition in `/etc/aule`.
+- **The check.** It finishes by running `aule doctor` on the new pool, and starts or restarts aulë only if nothing failed.
+
+### Repairing and upgrading
+
+`sudo aule init --repair` checks the setup of a machine that already has pools and fixes what it can, without adding a pool. It goes through the same steps as above except the pool questions, runs `aule doctor` on every pool, and restarts aulë only if something changed. On a healthy machine it asks nothing and changes nothing. When `aule doctor` finds something init can fix, the command it prints is this one.
+
+After `brew upgrade aule`, the copy in `/usr/local/bin` is still the old version. Bring it up to date with:
+
+```sh
+sudo "$(brew --prefix)/opt/aule/bin/aule" init --repair
+```
+
+Name the new binary by its full path, as here: plain `sudo aule` may find the old copy. After `apt upgrade` nothing more is needed; restart aulë when it suits you (`sudo systemctl restart aule`; running jobs finish first).
+
+### Tokens
 
 A pool's token needs to manage self-hosted runners. For a fine-grained token that's organization permission "Self-hosted runners: read and write" for an org pool, or repository "Administration: read and write" for a repo pool. A classic token needs `admin:org` or `repo`. Jobs never see the token: each runner gets a single-use just-in-time configuration instead.
+
+### By hand
 
 To set things up by hand instead, edit `/etc/aule/aule.toml` (see `packaging/aule.toml.example`), put each token in `/etc/aule/secrets/` with mode 600, and run `sudo aule doctor`. For the binary alone: `cargo install --locked --git https://github.com/reka18/aule`.
 
@@ -64,6 +87,9 @@ To set things up by hand instead, edit `/etc/aule/aule.toml` (see `packaging/aul
 
 ```sh
 aule status [--json]                     # pools, health, and what each slot is doing
+sudo aule doctor [--pool P]              # checks the config, token, job user, tools and service; prints a fix for what fails
+sudo aule init                           # adds a pool
+sudo aule init --repair                  # checks the setup and fixes what it can
 aule drain [--pool P] [--force]          # idle slots stop now, busy ones after their job
 aule resume [--pool P]
 sudo systemctl stop aule                 # drains, then forces after shutdown_grace
