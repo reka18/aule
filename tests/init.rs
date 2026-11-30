@@ -17,6 +17,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 struct Script {
     answers: VecDeque<String>,
     log: Vec<String>,
+    /// Someone is at the keyboard.
+    interactive: bool,
 }
 
 impl Script {
@@ -24,6 +26,7 @@ impl Script {
         Script {
             answers: answers.iter().map(|s| (*s).to_owned()).collect(),
             log: vec![],
+            interactive: false,
         }
     }
     fn next(&mut self, prompt: &str) -> String {
@@ -67,6 +70,9 @@ impl Prompt for Script {
     }
     fn say(&mut self, line: &str) {
         self.log.push(line.to_owned());
+    }
+    fn interactive(&self) -> bool {
+        self.interactive
     }
 }
 
@@ -1889,4 +1895,126 @@ async fn repair_sets_a_missing_git_lfs_filter_and_says_when_it_can_t() {
         assert!(host.lfs_set.borrow().is_empty(), "{log}");
         assert!(!log.contains("Nothing needed changing"), "{log}");
     }
+}
+
+#[tokio::test]
+async fn a_rejected_token_file_is_explained_and_another_token_asked_for_at_a_terminal() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("aule.toml");
+    // The usual answers: after the organization comes a token, typed.
+    let mut s = Script::new(&happy("<default>"));
+    s.interactive = true;
+    init::run_with_token(
+        &mut s,
+        &FakeHost::new(),
+        &cfg,
+        Some(&gh.uri()),
+        Some(NO_PERMISSION.into()),
+    )
+    .await
+    .unwrap();
+    let log = s.text();
+    assert!(
+        log.contains("✗ the token from --token-file can't be used:"),
+        "{log}"
+    );
+    assert!(log.contains("can't manage runners"), "{log}");
+    assert!(log.contains("? Token (input is hidden)"), "{log}");
+    let saved = std::fs::read_to_string(dir.path().join("secrets/auditramp.token")).unwrap();
+    assert_eq!(saved.trim(), GOOD, "the typed token is the one saved");
+}
+
+#[tokio::test]
+async fn a_second_pool_for_the_same_organization_is_offered_the_first_one_s_token() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config_with_a_pool(dir.path(), &gh).await;
+    let first = dir.path().join("secrets/auditramp.token");
+
+    // Yes (the default): no token is asked for. GitHub's spelling of the
+    // organization isn't needed to find it.
+    let answers = [
+        "0",
+        "0",
+        "auditramp",
+        "<default>",
+        "<default>",
+        "<default>",
+        "<default>",
+        "2",
+        "nobody",
+        "y",
+        "<default>",
+        "y",
+        "n",
+        "y",
+        "<default>",
+    ];
+    let mut s = Script::new(&answers);
+    init::run(&mut s, &FakeHost::new(), &cfg, Some(&gh.uri()))
+        .await
+        .unwrap();
+    let log = s.text();
+    assert!(
+        log.contains(&format!(
+            "Pool auditramp already has a token for auditramp ({})",
+            first.display()
+        )),
+        "{log}"
+    );
+    assert!(log.contains("? Use the same token for this pool?"), "{log}");
+    assert!(!log.contains("? Token (input is hidden)"), "{log}");
+    let c = Config::load(&cfg).unwrap();
+    assert_eq!(c.pools.len(), 2, "{log}");
+    // The new pool has its own copy.
+    for p in c.pools.values() {
+        let file = p.auth.token_file.as_ref().unwrap();
+        assert_eq!(std::fs::read_to_string(file).unwrap().trim(), GOOD, "{log}");
+    }
+
+    // A token GitHub no longer accepts isn't offered: it is asked for.
+    for p in c.pools.values() {
+        std::fs::write(p.auth.token_file.as_ref().unwrap(), "github_pat_revoked\n").unwrap();
+    }
+    let mut answers = vec!["0"];
+    answers.extend(happy("<default>"));
+    let mut s = Script::new(&answers);
+    let _ = init::run(&mut s, &FakeHost::new(), &cfg, Some(&gh.uri())).await;
+    let log = s.text();
+    assert!(
+        log.contains(&format!(
+            "Pool auditramp's token ({}) can't be used here:",
+            first.display()
+        )),
+        "{log}"
+    );
+    assert!(!log.contains("? Use the same token"), "{log}");
+    assert!(log.contains("? Token (input is hidden)"), "{log}");
+}
+
+#[tokio::test]
+async fn a_pool_for_another_organization_isn_t_offered_a_token() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("aule.toml");
+    std::fs::create_dir(dir.path().join("secrets")).unwrap();
+    let other = dir.path().join("secrets/other.token");
+    std::fs::write(&other, format!("{GOOD}\n")).unwrap();
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(
+        &cfg,
+        format!(
+            "[pools.other]\nscope = {{ org = \"SomeoneElse\" }}\nauth = {{ token_file = \"{}\" }}\nslots = 1\n",
+            other.display()
+        ),
+    )
+    .unwrap();
+    let mut answers = vec!["0"];
+    answers.extend(happy("<default>"));
+    let mut s = Script::new(&answers);
+    let _ = init::run(&mut s, &FakeHost::new(), &cfg, Some(&gh.uri())).await;
+    let log = s.text();
+    assert!(!log.contains("already has a token"), "{log}");
+    assert!(log.contains("? Token (input is hidden)"), "{log}");
 }
