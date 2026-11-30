@@ -778,8 +778,10 @@ fn lfs_filter_check(
             what,
             format!(
                 "{user}'s git has no LFS filter, so `git lfs pull` leaves pointer files \
-                 in place of LFS files; set it for every user with: \
-                 sudo git lfs install --system"
+                 in place of LFS files; `sudo {} init --repair` sets it for every user \
+                 when a pool requires git-lfs, or by hand: git lfs install --system",
+                env.current_exe()
+                    .map_or_else(|_| "aule".to_owned(), |exe| sh_quote(&exe))
             ),
         )
     } else {

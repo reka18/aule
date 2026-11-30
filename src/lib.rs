@@ -7,6 +7,7 @@ pub mod doctor;
 pub mod github;
 pub mod init;
 pub mod ipc;
+pub mod lfs;
 pub mod runner;
 pub mod secret;
 pub mod service;

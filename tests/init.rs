@@ -94,6 +94,10 @@ struct FakeHost {
     repointed: RefCell<Vec<(PathBuf, PathBuf)>>,
     /// Each start through a reload: whether the service was running.
     reloaded: RefCell<Vec<bool>>,
+    /// The Git LFS filter's state on this fake machine.
+    lfs: aule::lfs::State,
+    /// Each time the filter was set.
+    lfs_set: RefCell<Vec<aule::lfs::Fix>>,
     /// The service manager still holds the definition from before a change.
     definition_not_loaded: bool,
     /// The running service was started before its binary was replaced.
@@ -120,6 +124,8 @@ impl FakeHost {
             copies: RefCell::default(),
             repointed: RefCell::default(),
             reloaded: RefCell::default(),
+            lfs: aule::lfs::State::Set,
+            lfs_set: RefCell::default(),
             definition_not_loaded: false,
             runs_old_binary: false,
             copy_path: PathBuf::from("/usr/local/bin/aule"),
@@ -240,6 +246,13 @@ impl Host for FakeHost {
     }
     fn reload_service(&self, active: bool) -> std::io::Result<()> {
         self.reloaded.borrow_mut().push(active);
+        Ok(())
+    }
+    fn lfs_state(&self) -> aule::lfs::State {
+        self.lfs.clone()
+    }
+    fn set_lfs_filter(&self, fix: &aule::lfs::Fix) -> std::io::Result<()> {
+        self.lfs_set.borrow_mut().push(fix.clone());
         Ok(())
     }
     fn definition_not_loaded(&self) -> bool {
@@ -367,6 +380,7 @@ fn happy(last: &str) -> Vec<&str> {
         "4",
         "nobody",
         "y",
+        "<default>", // Git LFS: no, unless another pool uses it
         "y",
         "n",
         "y",
@@ -562,6 +576,7 @@ async fn a_missing_user_is_created_and_a_privileged_one_refused() {
         "admin-person",
         "aule-new",
         "y",
+        "n", // Git LFS
         "y",
         "n",
         "y",
@@ -613,8 +628,8 @@ async fn declining_the_summary_changes_nothing() {
     let gh = github().await;
     let dir = tempfile::tempdir().unwrap();
     let mut answers = happy("y");
-    answers[11] = "n"; // "Apply these changes?"
-    answers.truncate(12);
+    answers[12] = "n"; // "Apply these changes?"
+    answers.truncate(13);
     let mut s = Script::new(&answers);
     let err = init::run(
         &mut s,
@@ -1550,7 +1565,7 @@ async fn repair_brings_the_copy_up_to_date_and_then_offers_a_restart() {
     assert!(host.started.borrow().is_empty(), "{log}");
     assert!(log.contains("nothing changed, so no restart"), "{log}");
     assert!(
-        log.ends_with("Done. Nothing was changed; see the service binary check above."),
+        log.ends_with("Done. Nothing was changed; see the warnings above."),
         "the stale copy was left alone: {log}"
     );
 }
@@ -1680,4 +1695,177 @@ async fn a_host_with_pools_is_asked_whether_to_add_one_or_repair() {
         .await
         .unwrap();
     assert!(!s.text().contains("What would you like to do?"));
+}
+
+fn brew_git() -> aule::lfs::Fix {
+    aule::lfs::Fix {
+        git: PathBuf::from("/opt/homebrew/Cellar/git/2.50.0/bin/git"),
+        as_user: Some("ray".into()),
+    }
+}
+
+/// `happy`, saying yes to Git LFS.
+fn happy_with_lfs(last: &str) -> Vec<&str> {
+    let mut v = happy(last);
+    v[9] = "y";
+    v
+}
+
+#[tokio::test]
+async fn a_pool_whose_jobs_use_git_lfs_requires_it_and_gets_the_filter_set() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("aule.toml");
+    let host = FakeHost {
+        lfs: aule::lfs::State::Missing(brew_git()),
+        ..FakeHost::new()
+    };
+    let mut s = Script::new(&happy_with_lfs("<default>"));
+    init::run(&mut s, &host, &cfg, Some(&gh.uri()))
+        .await
+        .unwrap();
+    let log = s.text();
+    let c = Config::load(&cfg).unwrap();
+    assert!(
+        c.pools["auditramp"]
+            .require_tools
+            .contains(&"git-lfs".to_owned()),
+        "{log}"
+    );
+    assert!(
+        log.contains(
+            "  • set the Git LFS filter in the system config of \
+             /opt/homebrew/Cellar/git/2.50.0/bin/git (git config --system, run as ray)"
+        ),
+        "{log}"
+    );
+    let at = |needle: &str| {
+        log.find(needle)
+            .unwrap_or_else(|| panic!("{needle}: {log}"))
+    };
+    assert!(
+        at("? Apply these changes?") < at("✓ set the Git LFS filter"),
+        "{log}"
+    );
+    assert_eq!(*host.lfs_set.borrow(), [brew_git()], "{log}");
+
+    // A second pool: the question now defaults to yes, and a filter that
+    // is there is left alone.
+    let host = FakeHost::new();
+    let mut answers = vec!["0"];
+    answers.extend(happy("<default>"));
+    answers[5] = "second";
+    let mut s = Script::new(&answers);
+    init::run(&mut s, &host, &cfg, Some(&gh.uri()))
+        .await
+        .unwrap();
+    let c = Config::load(&cfg).unwrap();
+    assert_eq!(c.pools.len(), 2, "{}", s.text());
+    assert!(
+        c.pools
+            .values()
+            .all(|p| p.require_tools.contains(&"git-lfs".to_owned())),
+        "{}",
+        s.text()
+    );
+    assert!(host.lfs_set.borrow().is_empty(), "{}", s.text());
+    assert!(
+        !s.text().contains("• set the Git LFS filter"),
+        "{}",
+        s.text()
+    );
+}
+
+#[tokio::test]
+async fn a_pool_without_git_lfs_doesn_t_touch_git_s_config() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("aule.toml");
+    let host = FakeHost {
+        lfs: aule::lfs::State::Missing(brew_git()),
+        ..FakeHost::new()
+    };
+    let mut s = Script::new(&happy("<default>"));
+    init::run(&mut s, &host, &cfg, Some(&gh.uri()))
+        .await
+        .unwrap();
+    let c = Config::load(&cfg).unwrap();
+    assert!(
+        !c.pools["auditramp"]
+            .require_tools
+            .contains(&"git-lfs".to_owned())
+    );
+    assert!(host.lfs_set.borrow().is_empty(), "{}", s.text());
+    assert!(!s.text().contains("LFS filter"), "{}", s.text());
+
+    // Nor does repair, when no pool requires git-lfs.
+    let host = FakeHost {
+        lfs: aule::lfs::State::Missing(brew_git()),
+        ..host_with_service(dir.path(), Service::Active, None)
+    };
+    let mut s = Script::new(&[]);
+    init::repair(&mut s, &host, &cfg).await.unwrap();
+    assert!(host.lfs_set.borrow().is_empty(), "{}", s.text());
+    assert!(!s.text().contains("LFS filter"), "{}", s.text());
+}
+
+#[tokio::test]
+async fn repair_sets_a_missing_git_lfs_filter_and_says_when_it_can_t() {
+    use aule::lfs::State;
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("aule.toml");
+    let mut s = Script::new(&happy_with_lfs("<default>"));
+    init::run(&mut s, &FakeHost::new(), &cfg, Some(&gh.uri()))
+        .await
+        .unwrap();
+    let with = |lfs: State| FakeHost {
+        lfs,
+        ..host_with_service(dir.path(), Service::Active, None)
+    };
+
+    // Missing: listed, confirmed, set. No restart: git reads it each time.
+    let host = with(State::Missing(brew_git()));
+    let mut s = Script::new(&["<default>"]);
+    init::repair(&mut s, &host, &cfg).await.unwrap();
+    let log = s.text();
+    assert!(log.contains("  • set the Git LFS filter"), "{log}");
+    assert_eq!(*host.lfs_set.borrow(), [brew_git()], "{log}");
+    assert!(host.started.borrow().is_empty(), "{log}");
+    assert!(log.contains("nothing changed, so no restart"), "{log}");
+
+    // Declined: not set.
+    let host = with(State::Missing(brew_git()));
+    let mut s = Script::new(&["n"]);
+    assert!(init::repair(&mut s, &host, &cfg).await.is_err());
+    assert!(host.lfs_set.borrow().is_empty());
+
+    // There already: said, nothing asked.
+    let host = with(State::Set);
+    let mut s = Script::new(&[]);
+    init::repair(&mut s, &host, &cfg).await.unwrap();
+    let log = s.text();
+    assert!(
+        log.contains("✓ git's system config has the Git LFS filter"),
+        "{log}"
+    );
+    assert!(log.contains("Nothing needed changing."), "{log}");
+
+    // git-lfs isn't installed, or the filter can't be set: said, with
+    // what to do, and the host isn't called healthy.
+    for (state, text) in [
+        (State::NoGitLfs, "git-lfs isn't installed"),
+        (
+            State::CantSet("/opt/homebrew belongs to ray".into()),
+            "can't be set from here: /opt/homebrew belongs to ray",
+        ),
+    ] {
+        let host = with(state);
+        let mut s = Script::new(&[]);
+        init::repair(&mut s, &host, &cfg).await.unwrap();
+        let log = s.text();
+        assert!(log.contains(text), "{log}");
+        assert!(host.lfs_set.borrow().is_empty(), "{log}");
+        assert!(!log.contains("Nothing needed changing"), "{log}");
+    }
 }
