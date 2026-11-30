@@ -681,11 +681,11 @@ async fn without_a_service_it_installs_one_for_this_binary_then_starts_it() {
 }
 
 /// A running service whose binary is the file at the returned path.
-fn host_with_service(dir: &Path, why: Option<&str>) -> FakeHost {
+fn host_with_service(dir: &Path, service: Service, why: Option<&str>) -> FakeHost {
     let bin = dir.join("aule");
     std::fs::write(&bin, "aule").unwrap();
     FakeHost {
-        service: Service::Active,
+        service,
         env: FakeEnv {
             service_binary: Some((bin, why.map(str::to_owned))),
         },
@@ -696,13 +696,22 @@ fn host_with_service(dir: &Path, why: Option<&str>) -> FakeHost {
 #[tokio::test]
 async fn a_service_binary_others_can_change_isn_t_restarted_without_a_yes() {
     let gh = github().await;
-    for (why, answer, restarted) in [
-        (None, "<default>", true),
-        (Some("/x belongs to ray"), "<default>", false),
-        (Some("/x belongs to ray"), "y", true),
+    // Restarting a running service, and starting an installed one.
+    for (active, why, answer, restarted) in [
+        (true, None, "<default>", true),
+        (true, Some("/x belongs to ray"), "<default>", false),
+        (true, Some("/x belongs to ray"), "y", true),
+        (false, None, "<default>", true),
+        (false, Some("/x belongs to ray"), "<default>", false),
+        (false, Some("/x belongs to ray"), "y", true),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let host = host_with_service(dir.path(), why);
+        let service = if active {
+            Service::Active
+        } else {
+            Service::Inactive
+        };
+        let host = host_with_service(dir.path(), service, why);
         let mut s = Script::new(&happy(answer));
         init::run(
             &mut s,
@@ -716,11 +725,39 @@ async fn a_service_binary_others_can_change_isn_t_restarted_without_a_yes() {
         assert_eq!(
             !host.started.borrow().is_empty(),
             restarted,
-            "{why:?} {answer}: {log}"
+            "{active} {why:?} {answer}: {log}"
         );
+        assert_eq!(*host.started.borrow(), vec![active; usize::from(restarted)]);
         assert!(log.contains(doctor::SERVICE_BINARY), "{log}");
         assert_eq!(log.contains(doctor::ROOT_RISK), why.is_some(), "{log}");
     }
+}
+
+#[tokio::test]
+async fn a_service_started_through_a_wrapper_isn_t_restarted_without_a_yes() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let nice = dir.path().join("nice");
+    std::fs::write(&nice, "nice").unwrap();
+    let host = FakeHost {
+        service: Service::Active,
+        env: FakeEnv {
+            service_binary: Some((nice, None)),
+        },
+        ..FakeHost::new()
+    };
+    let mut s = Script::new(&happy("<default>"));
+    init::run(
+        &mut s,
+        &host,
+        &dir.path().join("aule.toml"),
+        Some(&gh.uri()),
+    )
+    .await
+    .unwrap();
+    let log = s.text();
+    assert!(log.contains(doctor::UNVERIFIED), "{log}");
+    assert!(host.started.borrow().is_empty(), "{log}");
 }
 
 #[tokio::test]

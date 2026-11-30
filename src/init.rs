@@ -403,9 +403,11 @@ async fn finish(
     let doctor_failures = checks.iter().filter(|c| c.status == Status::Fail).count();
     // Starting a binary someone else could change runs it as root: the
     // admin has to say yes, as when installing a service for such a binary.
-    let binary_ok = !checks
-        .iter()
-        .any(|c| c.what == doctor::SERVICE_BINARY && c.detail.contains(doctor::ROOT_RISK));
+    // The same when doctor couldn't tell which binary the service runs.
+    let binary_ok = !checks.iter().any(|c| {
+        c.what == doctor::SERVICE_BINARY
+            && (c.detail.contains(doctor::ROOT_RISK) || c.detail.contains(doctor::UNVERIFIED))
+    });
 
     if doctor_failures > 0 {
         prompt.say(&format!(

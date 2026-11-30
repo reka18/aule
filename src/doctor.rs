@@ -210,6 +210,9 @@ pub const SERVICE_BINARY: &str = "service binary";
 /// In that check's detail when someone other than root could change the
 /// binary. `aule init` then doesn't default to starting the service.
 pub const ROOT_RISK: &str = "whoever can change it gets root";
+/// In that check's detail when the definition doesn't name aulë's binary
+/// by its path, so nothing could be checked. `aule init` treats it the same.
+pub const UNVERIFIED: &str = "doctor can't tell which aule it runs";
 
 /// The binary the service runs (SPEC §6). It runs as root, so doctor says
 /// if anyone else could change it. It also warns if it isn't this binary:
@@ -240,8 +243,8 @@ fn service_check(env: &dyn Env) -> Check {
             Status::Warn,
             what,
             format!(
-                "the service starts {shown} by name, so doctor can't tell which aule it runs \
-                 or whether only root can change it; put the full path in its definition"
+                "the service starts {shown} by name, so {UNVERIFIED} or whether only root \
+                 can change it; put the full path in its definition"
             ),
         );
     }
@@ -255,7 +258,11 @@ fn service_check(env: &dyn Env) -> Check {
             return check(
                 Status::Fail,
                 what,
-                format!("the service runs {shown}, which isn't a file"),
+                format!(
+                    "the service runs {shown}, which isn't a file. Install aule there, or \
+                     remove the service's definition ({}) and run `sudo aule init` again",
+                    crate::service::DEFINITION_HINT
+                ),
             );
         }
     }
@@ -277,10 +284,7 @@ fn service_check(env: &dyn Env) -> Check {
         return check(
             Status::Warn,
             what,
-            format!(
-                "the service starts {shown}, not aule directly, so doctor can't tell which \
-                 aule it runs"
-            ),
+            format!("the service starts {shown}, not aule directly, so {UNVERIFIED}"),
         );
     }
     same_as_this_check(env, &bin)
@@ -316,21 +320,43 @@ fn same_as_this_check(env: &dyn Env, bin: &Path) -> Check {
         ),
         // The fix names this binary by its full path: plain `aule` under
         // sudo would find the old copy first.
-        Ok(false) => check(
-            Status::Warn,
-            what,
-            format!(
-                "the service runs {shown}, which differs from this aule ({exe}). If this one \
-                 is newer: sudo install -o root -m 755 {exe} {shown}, then {restart}",
-                exe = exe.display(),
-                restart = crate::service::RESTART_COMMAND
-            ),
-        ),
+        Ok(false) => {
+            let caution = env.not_root_only(&exe).map_or_else(String::new, |why| {
+                format!(" ({why}, so check it is the build you mean first)")
+            });
+            check(
+                Status::Warn,
+                what,
+                format!(
+                    "the service runs {shown}, which differs from this aule ({this}). If this \
+                     one is newer{caution}: sudo install -o root -m 755 {from} {to}, then \
+                     {restart}",
+                    this = exe.display(),
+                    from = sh_quote(&exe),
+                    to = sh_quote(bin),
+                    restart = crate::service::RESTART_COMMAND
+                ),
+            )
+        }
         Err(e) => check(
             Status::Warn,
             what,
             format!("can't compare {shown} with this aule: {e}"),
         ),
+    }
+}
+
+/// `path` as one word of a shell command: as it is if it is plain,
+/// otherwise in single quotes.
+fn sh_quote(path: &Path) -> String {
+    let p = path.to_string_lossy();
+    if !p.is_empty()
+        && p.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._+-@".contains(c))
+    {
+        p.into_owned()
+    } else {
+        format!("'{}'", p.replace('\'', "'\\''"))
     }
 }
 
@@ -1083,6 +1109,8 @@ mod tests {
         bin: Result<Option<PathBuf>, String>,
         exe: PathBuf,
         not_root_only: Option<String>,
+        /// Why the binary running doctor isn't root-only, if it isn't.
+        exe_not_root_only: Option<String>,
     }
 
     impl Env for ServiceEnv {
@@ -1095,8 +1123,13 @@ mod tests {
         fn current_exe(&self) -> std::io::Result<PathBuf> {
             Ok(self.exe.clone())
         }
-        fn not_root_only(&self, _exe: &Path) -> Option<String> {
-            self.not_root_only.clone()
+        fn not_root_only(&self, exe: &Path) -> Option<String> {
+            let this = std::fs::canonicalize(&self.exe).unwrap_or_else(|_| self.exe.clone());
+            if exe == this && self.bin.as_ref().is_ok_and(|b| b.as_deref() != Some(exe)) {
+                self.exe_not_root_only.clone()
+            } else {
+                self.not_root_only.clone()
+            }
         }
     }
 
@@ -1105,6 +1138,7 @@ mod tests {
             bin: Ok(Some(bin.to_path_buf())),
             exe: exe.to_path_buf(),
             not_root_only: not_root_only.map(str::to_owned),
+            exe_not_root_only: None,
         })
     }
 
@@ -1151,6 +1185,32 @@ mod tests {
             "{c}"
         );
         assert!(c.detail.contains(crate::service::RESTART_COMMAND), "{c}");
+        assert!(!c.detail.contains("check it is the build"), "{c}");
+        // If others could change this aule, the command comes with a caution.
+        let c = service_check(&ServiceEnv {
+            bin: Ok(Some(bin.clone())),
+            exe: newer.clone(),
+            not_root_only: None,
+            exe_not_root_only: Some("/home/ray belongs to ray".into()),
+        });
+        assert_eq!(c.status, Status::Warn, "{c}");
+        assert!(
+            c.detail
+                .contains("(/home/ray belongs to ray, so check it is the build you mean first)"),
+            "{c}"
+        );
+        // A path with a space is quoted in the command.
+        let spaced = dir.path().join("my builds");
+        std::fs::create_dir(&spaced).unwrap();
+        std::fs::write(spaced.join("aule"), "aule 3").unwrap();
+        let c = service(&bin, &spaced.join("aule"), None);
+        let real = std::fs::canonicalize(spaced.join("aule")).unwrap();
+        assert!(
+            c.detail
+                .contains(&format!("-m 755 '{}' {}", real.display(), bin.display())),
+            "{c}"
+        );
+        assert_eq!(sh_quote(Path::new("/a/it's")), "'/a/it'\\''s'");
 
         // Someone else can change it: a warning whatever its contents,
         // and no command that would copy the suspect file.
@@ -1172,6 +1232,7 @@ mod tests {
         let c = service(&nice, &exe, None);
         assert_eq!(c.status, Status::Warn, "{c}");
         assert!(c.detail.contains("not aule directly"), "{c}");
+        assert!(c.detail.contains(UNVERIFIED), "{c}");
         assert!(!c.detail.contains("sudo install"), "{c}");
         // Whatever the service starts is still checked for who can change it.
         let c = service(&nice, &exe, Some("/x belongs to ray"));
@@ -1193,11 +1254,13 @@ mod tests {
             let c = service(&bin, &exe, None);
             assert_eq!(c.status, Status::Fail, "{c}");
             assert!(c.detail.contains("isn't a file"), "{c}");
+            assert!(c.detail.contains("run `sudo aule init` again"), "{c}");
         }
         // A bare name is a unit systemd can start: not a failure.
         let c = service(Path::new("aule"), &exe, None);
         assert_eq!(c.status, Status::Warn, "{c}");
         assert!(c.detail.contains("by name"), "{c}");
+        assert!(c.detail.contains(UNVERIFIED), "{c}");
     }
 
     #[test]
@@ -1206,6 +1269,7 @@ mod tests {
             bin,
             exe: PathBuf::from("/nonexistent/aule"),
             not_root_only: None,
+            exe_not_root_only: None,
         };
         let c = service_check(&env(Ok(None)));
         assert_eq!(c.status, Status::Warn, "{c}");

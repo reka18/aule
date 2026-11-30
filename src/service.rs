@@ -186,6 +186,14 @@ pub const DEFINITION: &str = PLIST;
 #[cfg(not(target_os = "macos"))]
 pub const DEFINITION: &str = "/etc/systemd/system/aule.service";
 
+/// How to find the installed service's definition, for messages. systemd
+/// may have loaded it from another folder than `DEFINITION` (the .deb's is
+/// in /lib/systemd/system).
+#[cfg(target_os = "macos")]
+pub const DEFINITION_HINT: &str = PLIST;
+#[cfg(not(target_os = "macos"))]
+pub const DEFINITION_HINT: &str = "`systemctl cat aule` shows where it is";
+
 /// The path the service should run aulë from: this binary's, except that a
 /// Homebrew install's versioned Cellar path becomes Homebrew's `opt` link
 /// for it, which follows upgrades.
@@ -301,6 +309,23 @@ pub fn render(template: &str, exe: &Path) -> std::io::Result<String> {
 #[must_use]
 pub fn not_root_only(exe: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
+    not_root_only_in(exe, |p| {
+        let m = std::fs::symlink_metadata(p)?;
+        let target = if m.file_type().is_symlink() {
+            Some(std::fs::read_link(p)?)
+        } else {
+            None
+        };
+        Ok((m.uid(), m.mode(), target))
+    })
+}
+
+/// `not_root_only` over `lstat`, which gives a path's owner, its mode and,
+/// for a link, where it points, without following it.
+fn not_root_only_in(
+    exe: &Path,
+    lstat: impl Fn(&Path) -> std::io::Result<(u32, u32, Option<PathBuf>)>,
+) -> Option<String> {
     const MAX_PATHS: usize = 400;
     if !exe.is_absolute() {
         return Some(format!("{} isn't an absolute path", exe.display()));
@@ -315,25 +340,21 @@ pub fn not_root_only(exe: &Path) -> Option<String> {
             if seen.len() > MAX_PATHS {
                 return Some(format!("{} goes through too many links", exe.display()));
             }
-            let m = match std::fs::symlink_metadata(p) {
-                Ok(m) => m,
+            let (uid, mode, target) = match lstat(p) {
+                Ok(found) => found,
                 Err(e) => return Some(format!("{} can't be checked ({e})", p.display())),
             };
-            if m.uid() != 0 {
-                let owner = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(m.uid()))
+            if uid != 0 {
+                let owner = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
                     .ok()
                     .flatten()
-                    .map_or_else(|| format!("uid {}", m.uid()), |u| u.name);
+                    .map_or_else(|| format!("uid {uid}"), |u| u.name);
                 return Some(format!("{} belongs to {owner}", p.display()));
             }
-            if m.file_type().is_symlink() {
-                let target = match std::fs::read_link(p) {
-                    Ok(t) => t,
-                    Err(e) => return Some(format!("{} can't be checked ({e})", p.display())),
-                };
+            if let Some(target) = target {
                 // An absolute target replaces the folder in `join`.
                 todo.push(p.parent().unwrap_or(Path::new("/")).join(target));
-            } else if m.mode() & 0o022 != 0 {
+            } else if mode & 0o022 != 0 {
                 return Some(format!(
                     "{} can be written by others than root",
                     p.display()
@@ -524,6 +545,67 @@ mod tests {
         // What can't be checked counts as changeable.
         assert!(not_root_only(Path::new("/nonexistent-aule/bin/aule")).is_some());
         assert!(not_root_only(Path::new("bin/aule")).is_some());
+    }
+
+    /// A made-up tree: path → (uid, mode, link target). Anything else is missing.
+    fn tree(
+        entries: &[(&str, u32, u32, Option<&str>)],
+    ) -> impl Fn(&Path) -> std::io::Result<(u32, u32, Option<PathBuf>)> {
+        let map: std::collections::HashMap<PathBuf, (u32, u32, Option<PathBuf>)> = entries
+            .iter()
+            .map(|&(p, uid, mode, t)| (PathBuf::from(p), (uid, mode, t.map(PathBuf::from))))
+            .collect();
+        move |p| {
+            map.get(p)
+                .cloned()
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+        }
+    }
+
+    #[test]
+    fn each_link_on_the_way_is_followed_one_hop_at_a_time() {
+        const DIR: u32 = 0o755;
+        // /opt/aule → /srv/cur → /usr/local, all links root's. The file
+        // and its real path are root-only; /srv is ray's, so ray can
+        // re-point /srv/cur.
+        let base = [
+            ("/", 0, DIR, None),
+            ("/opt", 0, DIR, None),
+            ("/opt/aule", 0, 0o777, Some("/srv/cur")),
+            ("/opt/aule/bin", 0, DIR, None),
+            ("/opt/aule/bin/aule", 0, DIR, None),
+            ("/srv/cur", 0, 0o777, Some("../usr/local")),
+            ("/srv/cur/..", 0, DIR, None),
+            ("/srv/../usr/local", 0, DIR, None),
+            ("/srv/../usr", 0, DIR, None),
+            ("/srv/..", 0, DIR, None),
+        ];
+        let exe = Path::new("/opt/aule/bin/aule");
+        let with_srv = |uid, mode| {
+            let mut t = base.to_vec();
+            t.push(("/srv", uid, mode, None));
+            not_root_only_in(exe, tree(&t))
+        };
+        assert_eq!(with_srv(0, DIR), None);
+        // (A name instead of "uid 1000" where the machine has such a user.)
+        assert!(with_srv(1000, DIR).unwrap().starts_with("/srv belongs to "));
+        assert_eq!(
+            with_srv(0, 0o775).unwrap(),
+            "/srv can be written by others than root"
+        );
+        // A link's own mode (always 777) isn't held against it.
+        // A hop that can't be looked at counts as changeable.
+        assert_eq!(
+            not_root_only_in(exe, tree(&base)).unwrap(),
+            "/srv can't be checked (entity not found)"
+        );
+        // A loop of links ends.
+        let looped = [
+            ("/", 0, DIR, None),
+            ("/a", 0, 0o777, Some("/b")),
+            ("/b", 0, 0o777, Some("/a")),
+        ];
+        assert_eq!(not_root_only_in(Path::new("/a"), tree(&looped)), None);
     }
 
     #[test]
