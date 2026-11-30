@@ -193,6 +193,73 @@ pub fn service_binary() -> std::io::Result<PathBuf> {
     Ok(stable_path(&std::env::current_exe()?))
 }
 
+/// The binary the installed service runs, from its definition. `Ok(None)`
+/// when the service isn't installed.
+#[cfg(not(target_os = "macos"))]
+pub fn installed_binary() -> Result<Option<PathBuf>, String> {
+    // What systemd has loaded, whichever folder the unit is in (the .deb
+    // puts it in /lib/systemd/system) and with any drop-ins applied.
+    let out = Command::new("systemctl")
+        .args([
+            "show",
+            "--property=LoadState",
+            "--property=ExecStart",
+            "aule.service",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("systemctl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "systemctl show aule.service failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    exec_start_path(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The binary in `systemctl show --property=LoadState --property=ExecStart`
+/// output. `Ok(None)` when no such unit is loaded.
+pub fn exec_start_path(show: &str) -> Result<Option<PathBuf>, String> {
+    let value = |key: &str| {
+        show.lines()
+            .find_map(|l| l.strip_prefix(key).and_then(|l| l.strip_prefix('=')))
+    };
+    if value("LoadState") == Some("not-found") {
+        return Ok(None);
+    }
+    // ExecStart={ path=/usr/local/bin/aule ; argv[]=/usr/local/bin/aule run … }
+    let path = value("ExecStart")
+        .and_then(|v| v.strip_prefix("{ path="))
+        .and_then(|v| v.split_once(" ; argv[]=").map(|(path, _)| path))
+        .filter(|p| !p.is_empty())
+        .ok_or("the unit has no ExecStart that systemctl can show")?;
+    Ok(Some(PathBuf::from(path)))
+}
+
+/// The binary the installed service runs, from its definition. `Ok(None)`
+/// when the service isn't installed.
+#[cfg(target_os = "macos")]
+pub fn installed_binary() -> Result<Option<PathBuf>, String> {
+    if !Path::new(PLIST).exists() {
+        return Ok(None);
+    }
+    // plutil reads XML and binary plists alike. `Program` wins over
+    // `ProgramArguments` in launchd when both are set.
+    for key in ["Program", "ProgramArguments.0"] {
+        let out = Command::new("/usr/bin/plutil")
+            .args(["-extract", key, "raw", "-o", "-", PLIST])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("plutil: {e}"))?;
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if out.status.success() && !path.is_empty() {
+            return Ok(Some(PathBuf::from(path)));
+        }
+    }
+    Err(format!("{PLIST} names no program that plutil can read"))
+}
+
 /// `<prefix>/Cellar/aule/<version>/bin/aule` → `<prefix>/opt/aule/bin/aule`;
 /// any other path as it is.
 #[must_use]
@@ -387,6 +454,28 @@ mod tests {
         for t in [&unit, &plist] {
             assert!(!t.contains(TEMPLATE_BINARY), "{t}");
         }
+    }
+
+    #[test]
+    fn the_unit_s_binary_is_read_from_systemctl_show() {
+        let loaded = "LoadState=loaded\nExecStart={ path=/opt/x/aule ; argv[]=/opt/x/aule run --config /etc/aule/aule.toml ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n";
+        assert_eq!(
+            exec_start_path(loaded),
+            Ok(Some(PathBuf::from("/opt/x/aule")))
+        );
+        // Property order isn't promised.
+        let swapped = "ExecStart={ path=/usr/bin/aule ; argv[]=/usr/bin/aule run ; ignore_errors=no }\nLoadState=loaded\n";
+        assert_eq!(
+            exec_start_path(swapped),
+            Ok(Some(PathBuf::from("/usr/bin/aule")))
+        );
+        assert_eq!(
+            exec_start_path("LoadState=not-found\nExecStart=\n"),
+            Ok(None)
+        );
+        // A unit that is there but has nothing to start is an error, not "not installed".
+        assert!(exec_start_path("LoadState=loaded\nExecStart=\n").is_err());
+        assert!(exec_start_path("LoadState=masked\n").is_err());
     }
 
     #[test]

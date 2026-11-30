@@ -98,6 +98,19 @@ pub trait Env {
     ) -> Result<Option<String>, String> {
         git_config(git, env, key)
     }
+    /// The binary aulë's service runs, from its definition. `Ok(None)` when
+    /// the service isn't installed.
+    fn service_binary(&self) -> Result<Option<PathBuf>, String> {
+        crate::service::installed_binary()
+    }
+    /// The binary running doctor.
+    fn current_exe(&self) -> std::io::Result<PathBuf> {
+        std::env::current_exe()
+    }
+    /// Why someone other than root could change `exe`; `None` if only root can.
+    fn not_root_only(&self, exe: &Path) -> Option<String> {
+        crate::service::not_root_only(exe)
+    }
 }
 
 /// This machine.
@@ -139,6 +152,7 @@ pub async fn run(config_path: &Path, pool: Option<&str>, env: &dyn Env) -> Vec<C
         return out;
     }
     out.push(disk_check(&cfg.state_dir));
+    out.push(service_check(env));
     let platform = match dist::current_platform() {
         Ok(p) => {
             out.push(check(Status::Pass, "platform", p));
@@ -189,6 +203,111 @@ pub async fn run(config_path: &Path, pool: Option<&str>, env: &dyn Env) -> Vec<C
         out.extend(lfs_check(name, plan, &job_users, env));
     }
     out
+}
+
+/// The binary the service runs (SPEC §6). It runs as root, so it fails if
+/// anyone else could change it. It warns if it isn't this binary: after an
+/// upgrade the service may still run an old copy.
+fn service_check(env: &dyn Env) -> Check {
+    let what = "service binary";
+    let bin = match env.service_binary() {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            return check(
+                Status::Warn,
+                what,
+                "aulë's service isn't installed; `sudo aule init` installs it",
+            );
+        }
+        Err(e) => {
+            return check(
+                Status::Warn,
+                what,
+                format!("can't tell which binary the service runs: {e}"),
+            );
+        }
+    };
+    let shown = bin.display();
+    if !bin.is_absolute() {
+        return check(
+            Status::Fail,
+            what,
+            format!("the service runs {shown}, which isn't an absolute path"),
+        );
+    }
+    if !std::fs::metadata(&bin).is_ok_and(|m| m.is_file()) {
+        return check(
+            Status::Fail,
+            what,
+            format!("the service runs {shown}, which isn't a file"),
+        );
+    }
+    if let Some(why) = env.not_root_only(&bin) {
+        return check(
+            Status::Fail,
+            what,
+            format!(
+                "the service runs {shown} as root, but {why}: whoever can change it gets root. \
+                 Install a copy only root can change (sudo install -o root -m 755 {shown} \
+                 /usr/local/bin/aule) and point the service at it"
+            ),
+        );
+    }
+    let exe = match env.current_exe().and_then(std::fs::canonicalize) {
+        Ok(e) => e,
+        Err(e) => {
+            return check(
+                Status::Warn,
+                what,
+                format!("{shown} is root-only, but this aule's own path is unknown: {e}"),
+            );
+        }
+    };
+    if std::fs::canonicalize(&bin).is_ok_and(|real| real == exe) {
+        return check(
+            Status::Pass,
+            what,
+            format!("{shown}, only root can change it"),
+        );
+    }
+    match same_contents(&bin, &exe) {
+        Ok(true) => check(
+            Status::Pass,
+            what,
+            format!("{shown}, only root can change it, same as this aule"),
+        ),
+        // The fix names this binary by its full path: plain `aule` under
+        // sudo would find the old copy first.
+        Ok(false) => check(
+            Status::Warn,
+            what,
+            format!(
+                "the service runs {shown}, which differs from this aule ({exe}). If this one \
+                 is newer: sudo install -o root -m 755 {exe} {shown}, then {restart}",
+                exe = exe.display(),
+                restart = crate::service::RESTART_COMMAND
+            ),
+        ),
+        Err(e) => check(
+            Status::Warn,
+            what,
+            format!("can't compare {shown} with this aule: {e}"),
+        ),
+    }
+}
+
+/// Whether two files hold the same bytes.
+fn same_contents(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use sha2::{Digest, Sha256};
+    let hash = |p: &Path| -> std::io::Result<_> {
+        let mut h = Sha256::new();
+        std::io::copy(&mut std::fs::File::open(p)?, &mut h)?;
+        Ok(h.finalize())
+    };
+    if std::fs::metadata(a)?.len() != std::fs::metadata(b)?.len() {
+        return Ok(false);
+    }
+    Ok(hash(a)? == hash(b)?)
 }
 
 /// Token file checks. Returns a client if the file gave a token.
@@ -920,6 +1039,114 @@ fn disk_check(state_dir: &Path) -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A machine whose service runs `bin`, checked by an aule at `exe`.
+    struct ServiceEnv {
+        bin: Result<Option<PathBuf>, String>,
+        exe: PathBuf,
+        not_root_only: Option<String>,
+    }
+
+    impl Env for ServiceEnv {
+        fn users(&self) -> &dyn UserDb {
+            &SystemUsers
+        }
+        fn service_binary(&self) -> Result<Option<PathBuf>, String> {
+            self.bin.clone()
+        }
+        fn current_exe(&self) -> std::io::Result<PathBuf> {
+            Ok(self.exe.clone())
+        }
+        fn not_root_only(&self, _exe: &Path) -> Option<String> {
+            self.not_root_only.clone()
+        }
+    }
+
+    fn service(bin: &Path, exe: &Path, not_root_only: Option<&str>) -> Check {
+        service_check(&ServiceEnv {
+            bin: Ok(Some(bin.to_path_buf())),
+            exe: exe.to_path_buf(),
+            not_root_only: not_root_only.map(str::to_owned),
+        })
+    }
+
+    #[test]
+    fn the_service_binary_must_be_root_only_and_should_be_this_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, same, newer) = (
+            dir.path().join("installed"),
+            dir.path().join("same"),
+            dir.path().join("newer"),
+        );
+        std::fs::write(&bin, "aule 1").unwrap();
+        std::fs::write(&same, "aule 1").unwrap();
+        std::fs::write(&newer, "aule 2").unwrap();
+
+        // The service's own binary runs doctor.
+        let c = service(&bin, &bin, None);
+        assert_eq!(c.status, Status::Pass, "{c}");
+        // Reached through a link, it is still the same file.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&bin, &link).unwrap();
+        let c = service(&bin, &link, None);
+        assert_eq!(c.status, Status::Pass, "{c}");
+        assert!(!c.detail.contains("same as"), "{c}");
+        // Another copy with the same bytes.
+        let c = service(&bin, &same, None);
+        assert_eq!(c.status, Status::Pass, "{c}");
+        assert!(c.detail.contains("same as this aule"), "{c}");
+
+        // A different build: a warning whose fix names this binary by its
+        // full path, since plain `aule` under sudo would be the old copy.
+        let c = service(&bin, &newer, None);
+        assert_eq!(c.status, Status::Warn, "{c}");
+        let real = std::fs::canonicalize(&newer).unwrap();
+        assert!(
+            c.detail.contains(&format!(
+                "sudo install -o root -m 755 {} {}",
+                real.display(),
+                bin.display()
+            )),
+            "{c}"
+        );
+        assert!(c.detail.contains(crate::service::RESTART_COMMAND), "{c}");
+
+        // Someone else can change it: a failure, whatever its contents.
+        let c = service(&bin, &bin, Some("/x belongs to ray"));
+        assert_eq!(c.status, Status::Fail, "{c}");
+        assert!(c.detail.contains("/x belongs to ray"), "{c}");
+        assert!(c.detail.contains("gets root"), "{c}");
+    }
+
+    #[test]
+    fn a_service_binary_that_isn_t_a_file_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("aule");
+        std::fs::write(&exe, "aule").unwrap();
+        for bin in [dir.path().join("gone"), dir.path().to_path_buf()] {
+            let c = service(&bin, &exe, None);
+            assert_eq!(c.status, Status::Fail, "{c}");
+            assert!(c.detail.contains("isn't a file"), "{c}");
+        }
+        let c = service(Path::new("bin/aule"), &exe, None);
+        assert_eq!(c.status, Status::Fail, "{c}");
+        assert!(c.detail.contains("isn't an absolute path"), "{c}");
+    }
+
+    #[test]
+    fn no_service_or_an_unreadable_one_is_a_warning() {
+        let env = |bin| ServiceEnv {
+            bin,
+            exe: PathBuf::from("/nonexistent/aule"),
+            not_root_only: None,
+        };
+        let c = service_check(&env(Ok(None)));
+        assert_eq!(c.status, Status::Warn, "{c}");
+        assert!(c.detail.contains("isn't installed"), "{c}");
+        let c = service_check(&env(Err("systemctl: not found".into())));
+        assert_eq!(c.status, Status::Warn, "{c}");
+        assert!(c.detail.contains("systemctl: not found"), "{c}");
+    }
 
     fn user(name: &str, uid: u32, gid: u32) -> JobUser {
         JobUser {

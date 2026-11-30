@@ -140,6 +140,10 @@ impl doctor::Env for FakeEnv {
     fn find_tool(&self, tool: &str, _path: &str) -> Option<PathBuf> {
         Some(Path::new("/fake/bin").join(tool))
     }
+    // No service on the fake machine: don't look at the real one's.
+    fn service_binary(&self) -> Result<Option<PathBuf>, String> {
+        Ok(None)
+    }
 }
 
 impl Host for FakeHost {
