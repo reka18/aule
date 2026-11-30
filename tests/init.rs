@@ -144,7 +144,6 @@ impl doctor::Env for FakeEnv {
         &self,
         _git: &Path,
         _env: &std::collections::BTreeMap<String, String>,
-        _run_as: Option<(u32, u32)>,
         _key: &str,
     ) -> Result<Option<String>, String> {
         Ok(Some("file:/etc/gitconfig git-lfs filter-process".into()))
