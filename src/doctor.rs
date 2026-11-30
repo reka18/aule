@@ -44,11 +44,19 @@ impl fmt::Display for Check {
 /// quote files a job can write, and doctor prints to an admin's terminal:
 /// raw escape sequences could rewrite what it shows.
 fn printable(s: &str) -> std::borrow::Cow<'_, str> {
-    if s.chars().any(char::is_control) {
+    // Control characters, and the invisible ones that reorder or hide text
+    // (bidi controls, zero-width characters, line and paragraph separators).
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c,
+                '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+    };
+    if s.chars().any(hidden) {
         s.chars()
             .map(|c| {
-                if c.is_control() {
-                    c.escape_debug().to_string()
+                if hidden(c) {
+                    c.escape_unicode().to_string()
                 } else {
                     c.to_string()
                 }
@@ -481,6 +489,15 @@ fn lfs_filter_check(
     env.find_tool("git-lfs", path)?;
     let git = env.find_tool("git", path)?;
     let what = format!("{pool}: git lfs filter");
+    // What's shown of a value: `git lfs install` writes 22 characters, and
+    // one in the job user's own file could be anything up to 1 MiB.
+    let short = |v: &str| -> String {
+        let mut out: String = v.chars().take(100).collect();
+        if v.chars().nth(100).is_some() {
+            out.push('…');
+        }
+        out
+    };
     let pass = |v: String| {
         Some(check(
             Status::Pass,
@@ -489,9 +506,14 @@ fn lfs_filter_check(
         ))
     };
 
-    // The job user's own config: ~/.gitconfig and $XDG_CONFIG_HOME/git/config.
+    // The job user's own config: ~/.gitconfig and $XDG_CONFIG_HOME/git/config,
+    // unless the pool points jobs' git at another file instead.
     let mut problems = Vec::new();
-    if let Some(home) = slot_env.get("HOME") {
+    if let Some(global) = slot_env.get("GIT_CONFIG_GLOBAL") {
+        problems.push(format!(
+            "the pool sets GIT_CONFIG_GLOBAL={global}, which doctor doesn't read"
+        ));
+    } else if let Some(home) = slot_env.get("HOME") {
         let home = Path::new(home);
         let xdg = slot_env.get("XDG_CONFIG_HOME").map_or_else(
             || (home, ".config/git/config"),
@@ -501,7 +523,7 @@ fn lfs_filter_check(
             match read_config_file(base, rel, run_as.map(|(uid, _)| uid)) {
                 Ok(Some(text)) => {
                     if let Some(v) = lfs_process_in(&text) {
-                        return pass(format!("file:{} {v}", base.join(rel).display()));
+                        return pass(format!("file:{} {}", base.join(rel).display(), short(&v)));
                     }
                 }
                 Ok(None) => {}
@@ -520,7 +542,7 @@ fn lfs_filter_check(
         checked = checked.and_then(|_| resolve_unreplaceable(&git, uid, gid));
     }
     match checked.and_then(|real| env.git_config(&real, slot_env, LFS_KEY)) {
-        Ok(Some(v)) => return pass(v),
+        Ok(Some(v)) => return pass(short(&v)),
         Ok(None) => {}
         Err(e) => problems.push(e),
     }
@@ -669,6 +691,30 @@ fn read_config_file(base: &Path, rel: &str, owner: Option<u32>) -> Result<Option
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
+/// The environment for the git doctor runs: the system PATH, not the
+/// slot's (a `path_prepend` folder can be the job user's), and from the
+/// slot only what picks the system and command-line scopes, which the
+/// pool's config sets.
+fn scope_env(slot: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = slot
+        .iter()
+        .filter(|(k, _)| {
+            matches!(
+                k.as_str(),
+                "GIT_CONFIG_SYSTEM"
+                    | "GIT_CONFIG_NOSYSTEM"
+                    | "GIT_CONFIG_COUNT"
+                    | "GIT_CONFIG_PARAMETERS"
+                    | "LANG"
+            ) || k.starts_with("GIT_CONFIG_KEY_")
+                || k.starts_with("GIT_CONFIG_VALUE_")
+        })
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    env.insert("PATH".into(), crate::config::DEFAULT_PATH.into());
+    env
+}
+
 /// A home folder that doesn't exist, for the git doctor runs.
 const NO_HOME: &str = "/nonexistent/aule-doctor";
 
@@ -694,7 +740,7 @@ fn git_config_within(
     let mut cmd = std::process::Command::new(git);
     cmd.args(["config", "--show-origin", "--get", key])
         .env_clear()
-        .envs(env)
+        .envs(scope_env(env))
         // The job user's own config is read as a file instead (above). git
         // before 2.32 ignores GIT_CONFIG_GLOBAL, so give it no home either.
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -989,6 +1035,80 @@ mod tests {
         let c = lfs_in(Some(home.path()), Ok(None), true, true).unwrap();
         assert_eq!(c.status, Status::Warn, "{c}");
         assert!(c.detail.contains(".config is a link"), "{c}");
+    }
+
+    #[test]
+    fn the_git_doctor_runs_gets_the_system_path_not_the_job_s() {
+        let jobdir = tempfile::tempdir().unwrap();
+        let mut slot = BTreeMap::new();
+        slot.insert(
+            "PATH".to_owned(),
+            format!("{}:/usr/bin:/bin", jobdir.path().display()),
+        );
+        slot.insert(
+            "RUNNER_TOOL_CACHE".to_owned(),
+            jobdir.path().display().to_string(),
+        );
+        slot.insert("GIT_CONFIG_SYSTEM".to_owned(), "/etc/x".to_owned());
+        slot.insert("GIT_CONFIG_KEY_0".to_owned(), "a.b".to_owned());
+        let env = scope_env(&slot);
+        assert_eq!(env["PATH"], crate::config::DEFAULT_PATH);
+        assert_eq!(env["GIT_CONFIG_SYSTEM"], "/etc/x");
+        assert_eq!(env["GIT_CONFIG_KEY_0"], "a.b");
+        assert!(!env.contains_key("RUNNER_TOOL_CACHE"));
+        // A script git that looks up `sh` by name finds the system's, not
+        // one planted in the job's PATH folder.
+        let planted = script(jobdir.path(), "sh", "echo planted > \"$0.ran\"\nexit 0\n");
+        let gitdir = tempfile::tempdir().unwrap();
+        let git = gitdir.path().join("git");
+        std::fs::write(&git, "#!/usr/bin/env sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&git, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        assert_eq!(
+            run_git(&git, &slot, std::time::Duration::from_secs(10)),
+            Ok(None)
+        );
+        assert!(!planted.with_extension("ran").exists() && !jobdir.path().join("sh.ran").exists());
+    }
+
+    #[test]
+    fn doctor_shows_only_the_start_of_a_long_value_and_escapes_hidden_characters() {
+        let home = tempfile::tempdir().unwrap();
+        let long = format!(
+            "[filter \"lfs\"]\nprocess = git-lfs filter-process{}\n",
+            " x".repeat(5000)
+        );
+        std::fs::write(home.path().join(".gitconfig"), long).unwrap();
+        let c = lfs_in(Some(home.path()), Ok(None), true, true).unwrap();
+        assert_eq!(c.status, Status::Pass);
+        assert!(c.detail.len() < 400, "{}", c.detail.len());
+        assert!(c.detail.contains('…'), "{c}");
+        let shown = check(Status::Pass, "p", "a\u{202e}b\u{200b}c").to_string();
+        assert!(
+            shown.contains("\\u{202e}") && shown.contains("\\u{200b}"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_pool_s_own_global_config_isn_t_guessed_at() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(".gitconfig"), LFS_SECTION).unwrap();
+        let env = LfsEnv {
+            system: Some(Ok(None)),
+            lfs_installed: true,
+            git: PathBuf::from("/bin/sh"),
+            ran: std::cell::RefCell::default(),
+        };
+        let mut slot = BTreeMap::new();
+        slot.insert("HOME".to_owned(), home.path().display().to_string());
+        slot.insert(
+            "GIT_CONFIG_GLOBAL".to_owned(),
+            "/etc/aule/jobs.gitconfig".to_owned(),
+        );
+        let c = lfs_filter_check("p", "aule-p", &slot, None, &[], true, &env).unwrap();
+        assert_eq!(c.status, Status::Warn, "{c}");
+        assert!(c.detail.contains("GIT_CONFIG_GLOBAL"), "{c}");
     }
 
     #[test]
