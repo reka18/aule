@@ -139,7 +139,7 @@ aule init                    # interactive: writes aule.toml and the token file,
 - free disk space against the cache caps
 - the runner version is allowed by GitHub
 - the declared tools are present (§10)
-- when `git-lfs` is on the slot PATH, that the job user's git has the Git LFS filter (`git lfs install`), failing if the pool requires `git-lfs` and warning if not. Without it `git lfs pull` leaves pointer files in place of LFS files (L9). Debian's and Ubuntu's git-lfs package sets it system-wide; Homebrew's doesn't, so on a Mac run `sudo git lfs install --system` once.
+- when `git-lfs` is on the slot PATH, that the job user's git has the Git LFS filter (`git lfs install`), failing if the pool requires `git-lfs` and warning if not. Without it `git lfs pull` leaves pointer files in place of LFS files (L9). Debian's and Ubuntu's git-lfs package sets it system-wide; Homebrew's doesn't, so on a Mac run `sudo git lfs install --system` once. doctor runs that `git` as the job user, in its own process group with a 10 s limit, and only if the job user couldn't have replaced it: not if the job user owns the binary, the file it links to or a folder above either, or can write to one through a group or as anyone. doctor runs in an admin's terminal, so a program a job planted there could otherwise type into it.
 - on macOS, whether the job user can use Xcode if requested
 
 The CLI talks to the daemon over a Unix socket (`{run_dir}/aule.sock`, mode 0660, group `aule`), so `status`, `drain` and the rest don't need root.

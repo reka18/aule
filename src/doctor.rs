@@ -450,45 +450,142 @@ fn lfs_filter_check(
     )
 }
 
+/// How long `git config` may take before doctor gives up on it.
+const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn git_config(
     git: &Path,
     env: &BTreeMap<String, String>,
     run_as: Option<(u32, u32)>,
     key: &str,
 ) -> Result<Option<String>, String> {
+    git_config_within(git, env, run_as, key, GIT_TIMEOUT)
+}
+
+fn git_config_within(
+    git: &Path,
+    env: &BTreeMap<String, String>,
+    run_as: Option<(u32, u32)>,
+    key: &str,
+    timeout: std::time::Duration,
+) -> Result<Option<String>, String> {
     use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    let me = nix::unistd::geteuid();
+    if let Some((uid, gid)) = run_as {
+        if !me.is_root() && me.as_raw() != uid {
+            return Err(format!(
+                "only root can run git as uid {uid}; run sudo aule doctor"
+            ));
+        }
+        // doctor runs as root, in the terminal of whoever ran it. A git the
+        // job user could have replaced would run there too, so don't run it.
+        if let Some(why) = job_can_replace(git, uid, gid) {
+            return Err(format!(
+                "not running {}: {why}, so a job could put its own program there",
+                git.display()
+            ));
+        }
+    }
     let mut cmd = std::process::Command::new(git);
     cmd.args(["config", "--show-origin", "--get", key])
         .env_clear()
         .envs(env)
         .current_dir("/")
-        .stdin(std::process::Stdio::null());
-    if let Some((uid, gid)) = run_as {
-        let me = nix::unistd::geteuid();
-        if me.is_root() {
-            cmd.uid(uid).gid(gid);
-        } else if me.as_raw() != uid {
-            return Err(format!(
-                "only root can run git as uid {uid}; run sudo aule doctor"
-            ));
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // Its own process group, so a timeout kills everything it started.
+        .process_group(0);
+    if let Some((uid, gid)) = run_as
+        && me.is_root()
+    {
+        cmd.uid(uid).gid(gid);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", git.display()))?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Ok(None) | Err(_) => {
+                if let Ok(pid) = i32::try_from(child.id()) {
+                    let _ = nix::sys::signal::killpg(
+                        nix::unistd::Pid::from_raw(pid),
+                        nix::sys::signal::Signal::SIGKILL,
+                    );
+                }
+                let _ = child.wait();
+                return Err(format!("{} config took over {:?}", git.display(), timeout));
+            }
         }
     }
-    let out = cmd
-        .output()
+    let out = child
+        .wait_with_output()
         .map_err(|e| format!("{}: {e}", git.display()))?;
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
     match out.status.code() {
         Some(0) => Ok(Some(
             String::from_utf8_lossy(&out.stdout)
                 .trim()
                 .replace('\t', " "),
         )),
-        Some(1) => Ok(None),
-        _ => Err(format!(
-            "{} config: {}",
-            git.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        )),
+        // `git config --get` exits 1, silently, for a key that isn't set. A
+        // git that can't run at all (macOS's /usr/bin/git without developer
+        // tools) also exits 1, but says why.
+        Some(1) if stderr.is_empty() => Ok(None),
+        _ => Err(format!("{} config: {stderr}", git.display())),
     }
+}
+
+/// Why the job user (`uid`, running with group `gid`) could replace `path`:
+/// it, the file it links to, or a folder above either, is owned by the job
+/// user or writable by a group the job user is in, or by everyone (a sticky
+/// folder excepted). `None` when it can't.
+fn job_can_replace(path: &Path, uid: u32, gid: u32) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let name = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
+        .ok()
+        .flatten();
+    let in_group = |g: u32| {
+        g == gid
+            || name.as_ref().is_some_and(|u| {
+                u.gid.as_raw() == g
+                    || nix::unistd::Group::from_gid(nix::unistd::Gid::from_raw(g))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|grp| grp.mem.contains(&u.name))
+            })
+    };
+    let mut paths = vec![path.to_path_buf()];
+    if let Ok(real) = std::fs::canonicalize(path) {
+        paths.push(real);
+    }
+    for p in paths.iter().flat_map(|p| p.ancestors()) {
+        if p.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(m) = std::fs::symlink_metadata(p) else {
+            continue;
+        };
+        if m.uid() == uid {
+            return Some(format!("the job user owns {}", p.display()));
+        }
+        // A symlink's own mode means nothing. In a sticky folder (/tmp) only
+        // an entry's owner can replace it, and the owner was checked above.
+        if m.file_type().is_symlink() || (m.is_dir() && m.mode() & 0o1000 != 0) {
+            continue;
+        }
+        if m.mode() & 0o002 != 0 {
+            return Some(format!("anyone can write to {}", p.display()));
+        }
+        if m.mode() & 0o020 != 0 && in_group(m.gid()) {
+            return Some(format!("the job user's group can write to {}", p.display()));
+        }
+    }
+    None
 }
 
 fn find_in_path(tool: &str, path: &str) -> Option<PathBuf> {
@@ -649,6 +746,97 @@ mod tests {
         let got = git_config(&git, &env, None, key).unwrap().unwrap();
         assert!(got.ends_with(" git-lfs filter-process"), "{got}");
         assert!(got.contains(".gitconfig"), "{got}");
+    }
+
+    #[test]
+    fn a_git_the_job_user_could_replace_isn_t_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let me = nix::unistd::geteuid().as_raw();
+        let my_gid = nix::unistd::getegid().as_raw();
+        // A file this user owns: the "job user" (us) could replace it.
+        let dir = tempfile::tempdir().unwrap();
+        let git = dir.path().join("git");
+        std::fs::write(&git, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let why = job_can_replace(&git, me, my_gid).unwrap();
+        assert!(why.contains("owns"), "{why}");
+        let err = git_config(&git, &BTreeMap::new(), Some((me, my_gid)), "x.y").unwrap_err();
+        assert!(err.starts_with("not running"), "{err}");
+        // Seen as another user, with no group in common: only a folder
+        // anyone can write to counts.
+        let other = me.wrapping_add(12345);
+        let other_gid = my_gid.wrapping_add(12345);
+        assert_eq!(job_can_replace(&git, other, other_gid), None);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let why = job_can_replace(&git, other, other_gid).unwrap();
+        assert!(why.contains("anyone can write"), "{why}");
+        // A group the job user runs with.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
+        let why = job_can_replace(&git, other, my_gid).unwrap();
+        assert!(why.contains("group"), "{why}");
+        // The system's own git is fine.
+        if let Some(sys) = find_in_path("git", "/usr/bin") {
+            assert_eq!(job_can_replace(&sys, other, other_gid), None);
+        }
+    }
+
+    #[test]
+    fn a_git_that_exits_1_with_an_error_isn_t_a_missing_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let git = dir.path().join("git");
+        std::fs::write(
+            &git,
+            "#!/bin/sh\necho 'xcrun: error: invalid active developer path' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = git_config(&git, &BTreeMap::new(), None, "filter.lfs.process").unwrap_err();
+        assert!(err.contains("invalid active developer path"), "{err}");
+        std::fs::write(&git, "#!/bin/sh\nexit 1\n").unwrap();
+        assert_eq!(
+            git_config(&git, &BTreeMap::new(), None, "filter.lfs.process"),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn a_git_that_hangs_is_killed_with_what_it_started() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let git = dir.path().join("git");
+        let pidfile = dir.path().join("child.pid");
+        std::fs::write(
+            &git,
+            format!(
+                "#!/bin/sh\nsleep 60 &\necho $! > {}\nwait\n",
+                pidfile.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+        let err = git_config_within(
+            &git,
+            &BTreeMap::new(),
+            None,
+            "x.y",
+            std::time::Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert!(err.contains("took over"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // The sleep it started went with it.
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_err(),
+            "sleep {pid} is still running"
+        );
     }
 
     #[test]
