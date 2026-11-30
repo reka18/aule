@@ -155,6 +155,11 @@ pub async fn run(config_path: &Path, pool: Option<&str>, env: &dyn Env) -> Vec<C
             return out;
         }
     };
+    // Every pool's job user: any of them could have replaced a tool doctor runs.
+    let job_users: Vec<(u32, u32)> = plans
+        .iter()
+        .filter_map(|p| p.spec.slots.first().and_then(|s| s.run_as))
+        .collect();
     let mut release_checked = false;
     for plan in plans
         .iter()
@@ -173,7 +178,7 @@ pub async fn run(config_path: &Path, pool: Option<&str>, env: &dyn Env) -> Vec<C
         github_checks(&client, plan, &mut out).await;
         out.push(user_check(name, plan, &cfg, users));
         out.extend(tool_checks(name, plan, env));
-        out.extend(lfs_check(name, plan, env));
+        out.extend(lfs_check(name, plan, &job_users, env));
     }
     out
 }
@@ -442,10 +447,23 @@ fn tool_checks(pool: &str, plan: &PoolPlan, env: &dyn Env) -> Vec<Check> {
 /// reads only the system and command-line scopes, which the admin controls,
 /// and only if the job user couldn't have replaced that git. The job user's
 /// own (global) config is read as a file.
-fn lfs_check(pool: &str, plan: &PoolPlan, env: &dyn Env) -> Option<Check> {
+fn lfs_check(
+    pool: &str,
+    plan: &PoolPlan,
+    job_users: &[(u32, u32)],
+    env: &dyn Env,
+) -> Option<Check> {
     let slot = plan.spec.slots.first()?;
     let required = plan.require_tools.iter().any(|t| t == "git-lfs");
-    lfs_filter_check(pool, &plan.user.name, &slot.env, slot.run_as, required, env)
+    lfs_filter_check(
+        pool,
+        &plan.user.name,
+        &slot.env,
+        slot.run_as,
+        job_users,
+        required,
+        env,
+    )
 }
 
 const LFS_KEY: &str = "filter.lfs.process";
@@ -455,6 +473,7 @@ fn lfs_filter_check(
     user: &str,
     slot_env: &BTreeMap<String, String>,
     run_as: Option<(u32, u32)>,
+    job_users: &[(u32, u32)],
     required: bool,
     env: &dyn Env,
 ) -> Option<Check> {
@@ -479,7 +498,7 @@ fn lfs_filter_check(
             |x| (Path::new(x), "git/config"),
         );
         for (base, rel) in [(home, ".gitconfig"), xdg] {
-            match read_config_file(base, rel) {
+            match read_config_file(base, rel, run_as.map(|(uid, _)| uid)) {
                 Ok(Some(text)) => {
                     if let Some(v) = lfs_process_in(&text) {
                         return pass(format!("file:{} {v}", base.join(rel).display()));
@@ -491,15 +510,15 @@ fn lfs_filter_check(
         }
     }
 
-    // The system and command-line scopes, through a git the job user
-    // couldn't have replaced, run from the path that was checked.
-    let jobs_differ = run_as.is_some_and(|(uid, _)| uid != nix::unistd::geteuid().as_raw());
-    let checked = match run_as {
-        Some((uid, gid)) if jobs_differ => resolve_unreplaceable(&git, uid, gid),
-        _ => {
-            std::fs::canonicalize(&git).map_err(|e| format!("can't resolve {}: {e}", git.display()))
-        }
-    };
+    // The system and command-line scopes, through a git no pool's job user
+    // could have replaced (one running as doctor's own user is no boundary),
+    // run from the path that was checked.
+    let me = nix::unistd::geteuid().as_raw();
+    let mut checked =
+        std::fs::canonicalize(&git).map_err(|e| format!("can't resolve {}: {e}", git.display()));
+    for &(uid, gid) in run_as.iter().chain(job_users).filter(|(uid, _)| *uid != me) {
+        checked = checked.and_then(|_| resolve_unreplaceable(&git, uid, gid));
+    }
     match checked.and_then(|real| env.git_config(&real, slot_env, LFS_KEY)) {
         Ok(Some(v)) => return pass(v),
         Ok(None) => {}
@@ -554,57 +573,100 @@ fn lfs_process_in(text: &str) -> Option<String> {
     None
 }
 
+/// A file descriptor, closed when dropped.
+struct Fd(std::os::fd::RawFd);
+
+impl Drop for Fd {
+    fn drop(&mut self) {
+        let _ = nix::unistd::close(self.0);
+    }
+}
+
 /// A git config file of the job user's, `rel` under `base`, read as root
-/// without letting the job choose what root opens: no link on the way from
-/// `base` (folders are
-/// checked first, and the file is opened with `O_NOFOLLOW`), only a
-/// regular file, opened non-blocking so a FIFO can't hold doctor, and at
-/// most 1 MiB of it. `Ok(None)` when there's no such file.
-fn read_config_file(base: &Path, rel: &str) -> Result<Option<String>, String> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    let path = base.join(rel);
-    let rel = Path::new(rel);
-    let mut dir = base.to_path_buf();
-    if let Some(parent) = rel.parent() {
-        for c in parent.components() {
-            dir.push(c);
-            match std::fs::symlink_metadata(&dir) {
-                Ok(m) if m.file_type().is_symlink() => {
-                    return Err(format!("{} is a link; not followed", dir.display()));
-                }
-                Ok(m) if m.is_dir() => {}
-                Ok(_) => return Ok(None),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(format!("{}: {e}", dir.display())),
-            }
+/// without letting a job choose what root opens. It walks from the real
+/// folder above `base` by file descriptor, so nothing can be swapped
+/// between a check and an open: `base` and every folder in `rel` with
+/// `O_NOFOLLOW | O_DIRECTORY`, then the file with `O_NOFOLLOW |
+/// O_NONBLOCK` (a FIFO can't hold doctor). Only a regular file is read, at
+/// most 1 MiB, and only if `owner` (the job user, when there is one) owns
+/// it: not a system file, and not a hard link to root's. `Ok(None)` when
+/// there's no such file.
+fn read_config_file(base: &Path, rel: &str, owner: Option<u32>) -> Result<Option<String>, String> {
+    use nix::errno::Errno;
+    use nix::fcntl::{OFlag, openat};
+    use nix::sys::stat::{Mode, SFlag, fstat};
+    let shown = base.join(rel);
+    let gone = |e: Errno| matches!(e, Errno::ENOENT);
+    let refused = |p: &Path, e: Errno| match e {
+        Errno::ELOOP | Errno::ENOTDIR | Errno::EMLINK => {
+            format!("{} is a link or not a folder; not followed", p.display())
         }
-    }
-    let flags = nix::fcntl::OFlag::O_NONBLOCK | nix::fcntl::OFlag::O_NOFOLLOW;
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags.bits())
-        .open(&path)
-    {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        // O_NOFOLLOW on a link: ELOOP on Linux and macOS.
-        Err(e) if e.raw_os_error() == Some(nix::libc::ELOOP) => {
-            return Err(format!("{} is a link; not followed", path.display()));
-        }
-        Err(e) => return Err(format!("{}: {e}", path.display())),
+        e => format!("{}: {e}", p.display()),
     };
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("{} isn't a regular file", path.display()));
+    let (Some(base_name), Some(above)) = (base.file_name(), base.parent()) else {
+        return Err(format!("{} has no folder above it", base.display()));
+    };
+    let above = match std::fs::canonicalize(above) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", above.display())),
+    };
+    let folder = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mut dir = match openat(None, &above, folder, Mode::empty()) {
+        Ok(fd) => Fd(fd),
+        Err(e) => return Err(refused(&above, e)),
+    };
+    let rel_path = Path::new(rel);
+    let Some(file_name) = rel_path.file_name() else {
+        return Err(format!("{rel} names no file"));
+    };
+    let mut walked = above.clone();
+    let folders = std::iter::once(base_name).chain(
+        rel_path
+            .parent()
+            .into_iter()
+            .flat_map(Path::iter)
+            .filter(|c| !c.is_empty()),
+    );
+    for part in folders {
+        walked.push(part);
+        dir = match openat(Some(dir.0), part, folder, Mode::empty()) {
+            Ok(fd) => Fd(fd),
+            Err(e) if gone(e) => return Ok(None),
+            Err(e) => return Err(refused(&walked, e)),
+        };
     }
-    let mut text = String::new();
-    file.take(1 << 20)
-        .read_to_string(&mut text)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(Some(text))
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    let file = match openat(Some(dir.0), file_name, flags, Mode::empty()) {
+        Ok(fd) => Fd(fd),
+        Err(e) if gone(e) => return Ok(None),
+        Err(e) => return Err(refused(&shown, e)),
+    };
+    let st = fstat(file.0).map_err(|e| format!("{}: {e}", shown.display()))?;
+    if SFlag::from_bits_truncate(st.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG {
+        return Err(format!("{} isn't a regular file", shown.display()));
+    }
+    if let Some(uid) = owner
+        && st.st_uid != uid
+    {
+        return Err(format!(
+            "{} belongs to uid {}, not the job user; not read",
+            shown.display(),
+            st.st_uid
+        ));
+    }
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 8192];
+    while bytes.len() < 1 << 20 {
+        match nix::unistd::read(file.0, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => bytes.extend_from_slice(&buf[..n]),
+            Err(Errno::EINTR) => {}
+            Err(e) => return Err(format!("{}: {e}", shown.display())),
+        }
+    }
+    bytes.truncate(1 << 20);
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 /// A home folder that doesn't exist, for the git doctor runs.
@@ -853,6 +915,8 @@ mod tests {
         system: Option<Result<Option<String>, String>>,
         lfs_installed: bool,
         git: PathBuf,
+        /// The git it was asked to run.
+        ran: std::cell::RefCell<Option<PathBuf>>,
     }
 
     impl Env for LfsEnv {
@@ -864,11 +928,12 @@ mod tests {
         }
         fn git_config(
             &self,
-            _git: &Path,
+            git: &Path,
             _env: &BTreeMap<String, String>,
             key: &str,
         ) -> Result<Option<String>, String> {
             assert_eq!(key, LFS_KEY);
+            *self.ran.borrow_mut() = Some(git.to_path_buf());
             self.system.clone().expect("git must not run here")
         }
     }
@@ -884,12 +949,13 @@ mod tests {
             lfs_installed,
             // A real file, so it can be resolved.
             git: PathBuf::from("/bin/sh"),
+            ran: std::cell::RefCell::default(),
         };
         let mut slot_env = BTreeMap::new();
         if let Some(h) = home {
             slot_env.insert("HOME".to_owned(), h.display().to_string());
         }
-        lfs_filter_check("p", "aule-p", &slot_env, None, required, &env)
+        lfs_filter_check("p", "aule-p", &slot_env, None, &[], required, &env)
     }
 
     #[test]
@@ -914,7 +980,7 @@ mod tests {
             .unwrap();
         let c = lfs_in(Some(home.path()), Ok(None), true, true).unwrap();
         assert_eq!(c.status, Status::Warn, "{c}");
-        assert!(c.detail.contains("is a link; not followed"), "{c}");
+        assert!(c.detail.contains(".gitconfig is a link"), "{c}");
         // A linked folder on the way, too.
         let home = tempfile::tempdir().unwrap();
         std::fs::create_dir(elsewhere.path().join("git")).unwrap();
@@ -926,31 +992,102 @@ mod tests {
     }
 
     #[test]
-    fn a_root_doctor_won_t_run_a_git_the_job_user_could_replace() {
+    fn only_the_job_user_s_own_config_files_are_read() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(".gitconfig"), LFS_SECTION).unwrap();
+        let me = nix::unistd::geteuid().as_raw();
+        assert!(
+            read_config_file(home.path(), ".gitconfig", Some(me))
+                .unwrap()
+                .is_some()
+        );
+        let err =
+            read_config_file(home.path(), ".gitconfig", Some(me.wrapping_add(1))).unwrap_err();
+        assert!(err.contains("not the job user"), "{err}");
+        assert_eq!(read_config_file(home.path(), "missing", Some(me)), Ok(None));
+        assert_eq!(
+            read_config_file(home.path(), "no/such/config", Some(me)),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn a_linked_base_folder_isn_t_followed() {
+        // XDG_CONFIG_HOME pointing at a folder the job made a link.
+        let home = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::fs::create_dir(elsewhere.path().join("git")).unwrap();
+        std::fs::write(elsewhere.path().join("git/config"), LFS_SECTION).unwrap();
+        let xdg = home.path().join("xdg");
+        std::os::unix::fs::symlink(elsewhere.path(), &xdg).unwrap();
+        let err = read_config_file(&xdg, "git/config", None).unwrap_err();
+        assert!(err.contains("xdg is a link"), "{err}");
+        // The real folder above the base may itself be reached by a link
+        // (macOS's /var -> /private/var), which is fine.
+        let real = tempfile::tempdir().unwrap();
+        std::fs::create_dir(real.path().join("h")).unwrap();
+        std::fs::write(real.path().join("h/.gitconfig"), LFS_SECTION).unwrap();
+        let alias = home.path().join("alias");
+        std::os::unix::fs::symlink(real.path(), &alias).unwrap();
+        assert!(
+            read_config_file(&alias.join("h"), ".gitconfig", None)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_root_doctor_won_t_run_a_git_any_job_user_could_replace() {
         use std::os::unix::fs::PermissionsExt;
         let open = tempfile::tempdir().unwrap();
-        let git = script(open.path(), "git", "exit 0\n");
+        let script_path = script(open.path(), "git", "exit 0\n");
+        // Reached through a link in a safe folder.
+        let safe = tempfile::tempdir().unwrap();
+        let git = safe.path().join("git");
+        std::os::unix::fs::symlink(&script_path, &git).unwrap();
         std::fs::set_permissions(open.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
-        let other = (4_000_000_321, 4_000_000_321);
-        let env = LfsEnv {
-            system: None,
+        let this = (4_000_000_321, 4_000_000_321);
+        let lfs_env = |system: Option<Result<Option<String>, String>>| LfsEnv {
+            system,
             lfs_installed: true,
             git: git.clone(),
+            ran: std::cell::RefCell::default(),
         };
-        let c = lfs_filter_check("p", "aule-p", &BTreeMap::new(), Some(other), true, &env).unwrap();
+        let env = lfs_env(None);
+        let c =
+            lfs_filter_check("p", "aule-p", &BTreeMap::new(), Some(this), &[], true, &env).unwrap();
         assert_eq!(c.status, Status::Warn, "{c}");
         assert!(c.detail.contains("anyone can write"), "{c}");
-        // Once it's safe, git runs, from the resolved path.
+        // Once it's safe, git runs, from the resolved path, not the link.
         std::fs::set_permissions(open.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let env = LfsEnv {
-            system: Some(Ok(Some(
-                "file:/etc/gitconfig git-lfs filter-process".into(),
-            ))),
-            lfs_installed: true,
-            git,
-        };
-        let c = lfs_filter_check("p", "aule-p", &BTreeMap::new(), Some(other), true, &env).unwrap();
+        let env = lfs_env(Some(Ok(Some(
+            "file:/etc/gitconfig git-lfs filter-process".into(),
+        ))));
+        let c =
+            lfs_filter_check("p", "aule-p", &BTreeMap::new(), Some(this), &[], true, &env).unwrap();
         assert_eq!(c.status, Status::Pass, "{c}");
+        assert_eq!(
+            env.ran.borrow().as_deref(),
+            Some(std::fs::canonicalize(&script_path).unwrap().as_path())
+        );
+        // Another pool's job user counts too: one whose group can write
+        // to the folder git is in, though this pool's user can't.
+        std::fs::set_permissions(open.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
+        let group = std::os::unix::fs::MetadataExt::gid(&std::fs::metadata(open.path()).unwrap());
+        let other_pool = (4_000_000_654, group);
+        let env = lfs_env(None);
+        let c = lfs_filter_check(
+            "p",
+            "aule-p",
+            &BTreeMap::new(),
+            Some(this),
+            &[this, other_pool],
+            true,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(c.status, Status::Warn, "{c}");
+        assert!(c.detail.contains("group can write"), "{c}");
     }
 
     const LFS_SECTION: &str =
