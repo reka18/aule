@@ -70,6 +70,8 @@ impl Prompt for Script {
     }
 }
 
+// A fake machine: each yes/no is its own setting.
+#[allow(clippy::struct_excessive_bools)]
 struct FakeHost {
     root: bool,
     docker: bool,
@@ -86,6 +88,8 @@ struct FakeHost {
     /// Why a copy would be no safer, if it wouldn't be.
     copy_blocked: Option<String>,
     copies: RefCell<u32>,
+    /// The running service was started before its binary was replaced.
+    runs_old_binary: bool,
     /// Where the root-owned copy goes on this fake machine.
     copy_path: PathBuf,
     env: FakeEnv,
@@ -105,6 +109,7 @@ impl FakeHost {
             copy_fails: None,
             copy_blocked: None,
             copies: RefCell::default(),
+            runs_old_binary: false,
             copy_path: PathBuf::from("/usr/local/bin/aule"),
             env: FakeEnv::default(),
         }
@@ -212,6 +217,9 @@ impl Host for FakeHost {
     fn install_service(&self, exe: &Path) -> std::io::Result<()> {
         self.installed.borrow_mut().push(exe.to_path_buf());
         Ok(())
+    }
+    fn runs_old_binary(&self) -> bool {
+        self.runs_old_binary
     }
     fn copy_path(&self) -> PathBuf {
         self.copy_path.clone()
@@ -1255,6 +1263,59 @@ async fn repair_brings_the_copy_up_to_date_and_then_offers_a_restart() {
     assert_eq!(*host.copies.borrow(), 0, "{log}");
     assert!(host.started.borrow().is_empty(), "{log}");
     assert!(log.contains("nothing changed, so no restart"), "{log}");
+    assert!(
+        log.ends_with("Done. Nothing was changed; see the service binary check above."),
+        "the stale copy was left alone: {log}"
+    );
+}
+
+#[tokio::test]
+async fn repair_says_what_it_did_and_what_is_still_old() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config_with_a_pool(dir.path(), &gh).await;
+
+    // The copy is installed but the restart declined.
+    let host = host_running_the_copy(dir.path());
+    let mut s = Script::new(&["y", "y", "n"]);
+    init::repair(&mut s, &host, &cfg).await.unwrap();
+    let log = s.text();
+    assert!(host.started.borrow().is_empty(), "{log}");
+    assert!(
+        log.contains("aulë keeps running the old binary until it restarts:"),
+        "{log}"
+    );
+
+    // The next run: the copy is current, but aulë still runs the old one.
+    let host = FakeHost {
+        copy_is_current: true,
+        runs_old_binary: true,
+        ..host_running_the_copy(dir.path())
+    };
+    let mut s = Script::new(&["<default>"]);
+    init::repair(&mut s, &host, &cfg).await.unwrap();
+    let log = s.text();
+    assert!(
+        log.contains("? aulë was started before its binary"),
+        "{log}"
+    );
+    assert_eq!(*host.started.borrow(), [true], "{log}");
+    assert!(
+        log.ends_with("Done. Check on it with: aule status"),
+        "{log}"
+    );
+
+    // A stopped service is started: that is a change too.
+    let host = host_with_service(dir.path(), Service::Inactive, None);
+    let mut s = Script::new(&["<default>"]);
+    init::repair(&mut s, &host, &cfg).await.unwrap();
+    let log = s.text();
+    assert_eq!(*host.started.borrow(), [false], "{log}");
+    assert!(
+        log.ends_with("Done. Check on it with: aule status"),
+        "{log}"
+    );
+    assert!(!log.contains("Nothing needed changing"), "{log}");
 }
 
 #[tokio::test]
@@ -1271,6 +1332,10 @@ async fn repair_doesn_t_restart_after_a_failed_check() {
     assert!(done.doctor_failures > 0, "{log}");
     assert_eq!(*host.copies.borrow(), 1, "{log}");
     assert!(log.contains("Fix the failed checks"), "{log}");
+    assert!(
+        log.ends_with("Not done: see the failed checks above."),
+        "{log}"
+    );
     assert!(!log.contains("? Restart"), "{log}");
     assert!(host.started.borrow().is_empty(), "{log}");
 }
@@ -1283,8 +1348,13 @@ async fn repair_needs_root_and_a_pool() {
     let err = init::repair(&mut s, &FakeHost::new(), &dir.path().join("aule.toml"))
         .await
         .unwrap_err();
-    assert!(matches!(err, Error::NoPools(_)), "{err}");
-    assert!(err.to_string().contains("sudo aule init"), "{err}");
+    assert!(matches!(err, Error::NoPools(..)), "{err}");
+    // This binary by its full path: plain `aule` under sudo may be another.
+    assert!(
+        err.to_string()
+            .ends_with("add one with: sudo /opt/homebrew/opt/aule/bin/aule init"),
+        "{err}"
+    );
 
     let cfg = config_with_a_pool(dir.path(), &gh).await;
     let host = FakeHost {
@@ -1292,7 +1362,11 @@ async fn repair_needs_root_and_a_pool() {
         ..FakeHost::new()
     };
     let err = init::repair(&mut s, &host, &cfg).await.unwrap_err();
-    assert!(matches!(err, Error::NotRoot), "{err}");
+    assert!(
+        err.to_string()
+            .ends_with("sudo /opt/homebrew/opt/aule/bin/aule init --repair"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
