@@ -1,6 +1,7 @@
 //! `aule doctor` (SPEC §6): preflight checks. Each check passes, warns or
 //! fails, and any failure makes the command exit non-zero.
 
+use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -52,6 +53,18 @@ pub trait Env {
     /// Where `tool` is on `path` (a `:`-separated PATH), if it's there.
     fn find_tool(&self, tool: &str, path: &str) -> Option<PathBuf> {
         find_in_path(tool, path)
+    }
+    /// `git config --show-origin --get key` as a job's git sees it: with
+    /// only the slot's environment, from `/`, and as the job user when aulë
+    /// is root. `Ok(None)` when the key isn't set.
+    fn git_config(
+        &self,
+        git: &Path,
+        env: &BTreeMap<String, String>,
+        run_as: Option<(u32, u32)>,
+        key: &str,
+    ) -> Result<Option<String>, String> {
+        git_config(git, env, run_as, key)
     }
 }
 
@@ -136,6 +149,7 @@ pub async fn run(config_path: &Path, pool: Option<&str>, env: &dyn Env) -> Vec<C
         github_checks(&client, plan, &mut out).await;
         out.push(user_check(name, plan, &cfg, users));
         out.extend(tool_checks(name, plan, env));
+        out.extend(lfs_check(name, plan, env));
     }
     out
 }
@@ -390,6 +404,93 @@ fn tool_checks(pool: &str, plan: &PoolPlan, env: &dyn Env) -> Vec<Check> {
         .collect()
 }
 
+/// Git LFS works only with its filter in the git config jobs see (what
+/// `git lfs install` writes). Without it, `git lfs pull` downloads the
+/// objects but leaves pointer files in the checkout, and a fresh workspace
+/// every job means nothing left over hides that. Debian's and Ubuntu's
+/// git-lfs package sets the filter system-wide; Homebrew's doesn't.
+/// Checked when git-lfs is on the slot PATH: a failure if the pool requires
+/// it, a warning if not.
+fn lfs_check(pool: &str, plan: &PoolPlan, env: &dyn Env) -> Option<Check> {
+    let slot = plan.spec.slots.first()?;
+    let required = plan.require_tools.iter().any(|t| t == "git-lfs");
+    lfs_filter_check(pool, &plan.user.name, &slot.env, slot.run_as, required, env)
+}
+
+fn lfs_filter_check(
+    pool: &str,
+    user: &str,
+    slot_env: &BTreeMap<String, String>,
+    run_as: Option<(u32, u32)>,
+    required: bool,
+    env: &dyn Env,
+) -> Option<Check> {
+    let path = slot_env.get("PATH").map_or("", String::as_str);
+    env.find_tool("git-lfs", path)?;
+    let git = env.find_tool("git", path)?;
+    let what = format!("{pool}: git lfs filter");
+    Some(
+        match env.git_config(&git, slot_env, run_as, "filter.lfs.process") {
+            Ok(Some(v)) => check(Status::Pass, what, format!("{user}'s git has it ({v})")),
+            Ok(None) => check(
+                if required { Status::Fail } else { Status::Warn },
+                what,
+                format!(
+                    "{user}'s git has no LFS filter, so `git lfs pull` leaves pointer files \
+                     in place of LFS files; set it for every user with: \
+                     sudo git lfs install --system"
+                ),
+            ),
+            Err(e) => check(
+                Status::Warn,
+                what,
+                format!("can't read {user}'s git config: {e}"),
+            ),
+        },
+    )
+}
+
+fn git_config(
+    git: &Path,
+    env: &BTreeMap<String, String>,
+    run_as: Option<(u32, u32)>,
+    key: &str,
+) -> Result<Option<String>, String> {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new(git);
+    cmd.args(["config", "--show-origin", "--get", key])
+        .env_clear()
+        .envs(env)
+        .current_dir("/")
+        .stdin(std::process::Stdio::null());
+    if let Some((uid, gid)) = run_as {
+        let me = nix::unistd::geteuid();
+        if me.is_root() {
+            cmd.uid(uid).gid(gid);
+        } else if me.as_raw() != uid {
+            return Err(format!(
+                "only root can run git as uid {uid}; run sudo aule doctor"
+            ));
+        }
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("{}: {e}", git.display()))?;
+    match out.status.code() {
+        Some(0) => Ok(Some(
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .replace('\t', " "),
+        )),
+        Some(1) => Ok(None),
+        _ => Err(format!(
+            "{} config: {}",
+            git.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+    }
+}
+
 fn find_in_path(tool: &str, path: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     path.split(':').map(|d| Path::new(d).join(tool)).find(|p| {
@@ -466,6 +567,88 @@ mod tests {
             user_privileges("u", &user("aule-ci", 1002, 1002), groups).status,
             Status::Pass
         );
+    }
+
+    /// Every tool installed; `filter` is what the job's git config holds.
+    struct LfsEnv {
+        filter: Result<Option<String>, String>,
+        lfs_installed: bool,
+    }
+
+    impl Env for LfsEnv {
+        fn users(&self) -> &dyn UserDb {
+            &SystemUsers
+        }
+        fn find_tool(&self, tool: &str, _path: &str) -> Option<PathBuf> {
+            (tool != "git-lfs" || self.lfs_installed).then(|| Path::new("/x/bin").join(tool))
+        }
+        fn git_config(
+            &self,
+            _git: &Path,
+            _env: &BTreeMap<String, String>,
+            _run_as: Option<(u32, u32)>,
+            key: &str,
+        ) -> Result<Option<String>, String> {
+            assert_eq!(key, "filter.lfs.process");
+            self.filter.clone()
+        }
+    }
+
+    fn lfs(
+        filter: Result<Option<&str>, &str>,
+        lfs_installed: bool,
+        required: bool,
+    ) -> Option<Check> {
+        let env = LfsEnv {
+            filter: filter.map(|f| f.map(str::to_owned)).map_err(str::to_owned),
+            lfs_installed,
+        };
+        lfs_filter_check("p", "aule-p", &BTreeMap::new(), None, required, &env)
+    }
+
+    #[test]
+    fn a_job_user_without_the_lfs_filter_fails_when_the_pool_needs_git_lfs() {
+        let c = lfs(Ok(None), true, true).unwrap();
+        assert_eq!(c.status, Status::Fail);
+        assert!(c.detail.contains("git lfs install --system"), "{c}");
+        assert_eq!(lfs(Ok(None), true, false).unwrap().status, Status::Warn);
+        let c = lfs(
+            Ok(Some("file:/etc/gitconfig git-lfs filter-process")),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(c.status, Status::Pass);
+        assert!(c.detail.contains("/etc/gitconfig"), "{c}");
+        assert_eq!(lfs(Err("boom"), true, true).unwrap().status, Status::Warn);
+        assert!(
+            lfs(Ok(None), false, false).is_none(),
+            "no git-lfs, nothing to check"
+        );
+    }
+
+    #[test]
+    fn reads_the_filter_from_the_job_s_own_git_config() {
+        let Some(git) = find_in_path("git", "/usr/bin:/usr/local/bin:/opt/homebrew/bin:/bin")
+        else {
+            return;
+        };
+        let home = tempfile::tempdir().unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("HOME".to_owned(), home.path().display().to_string());
+        env.insert("PATH".to_owned(), "/usr/bin:/bin".to_owned());
+        // The machine's own /etc/gitconfig may set the filter: leave it out.
+        env.insert("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned());
+        let key = "filter.lfs.process";
+        assert_eq!(git_config(&git, &env, None, key), Ok(None));
+        std::fs::write(
+            home.path().join(".gitconfig"),
+            "[filter \"lfs\"]\n\tprocess = git-lfs filter-process\n",
+        )
+        .unwrap();
+        let got = git_config(&git, &env, None, key).unwrap().unwrap();
+        assert!(got.ends_with(" git-lfs filter-process"), "{got}");
+        assert!(got.contains(".gitconfig"), "{got}");
     }
 
     #[test]
