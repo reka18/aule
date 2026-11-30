@@ -115,6 +115,12 @@ pub trait Env {
     fn copy_blocked(&self) -> Option<String> {
         crate::service::copy_blocked()
     }
+    /// macOS: the developer folder `/usr/bin/git` and Apple's other tool
+    /// shims run from (what `xcode-select -p` prints), or why there is
+    /// none. `None` on other systems, which have no such shims.
+    fn developer_dir(&self) -> Option<Result<PathBuf, String>> {
+        developer_dir()
+    }
     /// Where `aule init` keeps its root-owned copy of aulë.
     fn root_copy(&self) -> PathBuf {
         PathBuf::from(crate::service::ROOT_COPY)
@@ -185,6 +191,16 @@ pub async fn run(config_path: &Path, pool: Option<&str>, env: &dyn Env) -> Vec<C
             return out;
         }
     };
+    // Whether a checked pool's jobs would run Apple's git shim.
+    let uses_shim = plans
+        .iter()
+        .filter(|p| pool.is_none_or(|want| p.spec.name == want))
+        .filter_map(|p| p.spec.slots.first())
+        .any(|slot| {
+            let path = slot.env.get("PATH").map_or("", String::as_str);
+            env.find_tool("git", path).as_deref() == Some(Path::new(APPLE_GIT))
+        });
+    out.extend(developer_tools_check(env.developer_dir(), uses_shim));
     // Every pool's job user: any of them could have replaced a tool doctor runs.
     let job_users: Vec<(u32, u32)> = plans
         .iter()
@@ -1128,6 +1144,61 @@ fn find_in_path(tool: &str, path: &str) -> Option<PathBuf> {
     })
 }
 
+/// Apple's shim for git: it runs the git of the selected developer folder.
+const APPLE_GIT: &str = "/usr/bin/git";
+
+/// The developer folder the system has selected, read from the link
+/// `xcode-select` keeps. No process is run: without developer tools,
+/// `xcode-select -p` and the shims themselves can open an install dialog.
+#[cfg(target_os = "macos")]
+fn developer_dir() -> Option<Result<PathBuf, String>> {
+    Some(
+        std::fs::canonicalize("/var/db/xcode_select_link")
+            .map_err(|e| format!("none is selected ({e})")),
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn developer_dir() -> Option<Result<PathBuf, String>> {
+    None
+}
+
+/// macOS: `/usr/bin/git`, `/usr/bin/cc` and the like are shims that run
+/// the tools of the selected Xcode or Command Line Tools. Without those
+/// the shims only print how to install them, so a job's first `git`
+/// fails. A failure when a pool's git is that shim (`uses_shim`), a
+/// warning otherwise. `dir`: what `Env::developer_dir` gave.
+fn developer_tools_check(dir: Option<Result<PathBuf, String>>, uses_shim: bool) -> Option<Check> {
+    let what = "developer tools";
+    let missing = |why: String| {
+        let fix = "install the Command Line Tools with `xcode-select --install` at the \
+                   Mac's screen, or select an installed Xcode with `sudo xcode-select -s \
+                   /Applications/Xcode.app`";
+        if uses_shim {
+            check(
+                Status::Fail,
+                what,
+                format!("{why}, so {APPLE_GIT}, which a pool's jobs use, is only a stub: {fix}"),
+            )
+        } else {
+            check(
+                Status::Warn,
+                what,
+                format!(
+                    "{why}, so Apple's tools in /usr/bin (git, cc, make) are only stubs: {fix}"
+                ),
+            )
+        }
+    };
+    Some(match dir? {
+        Ok(dir) if dir.join("usr/bin/git").is_file() => {
+            check(Status::Pass, what, dir.display().to_string())
+        }
+        Ok(dir) => missing(format!("{} is selected but has no git", dir.display())),
+        Err(why) => missing(why),
+    })
+}
+
 fn disk_check(state_dir: &Path) -> Check {
     let mut dir = state_dir;
     while !dir.exists() {
@@ -2006,5 +2077,36 @@ mod tests {
     fn finds_tools_on_a_path() {
         assert!(find_in_path("sh", "/nonexistent:/bin:/usr/bin").is_some());
         assert!(find_in_path("definitely-not-a-tool-xyz", "/bin:/usr/bin").is_none());
+    }
+    #[test]
+    fn missing_developer_tools_fail_when_a_pool_uses_apple_s_git() {
+        // Not macOS: no shims, no check.
+        assert!(developer_tools_check(None, true).is_none());
+
+        // A selected folder with a git in it.
+        let dir = tempfile::tempdir().unwrap();
+        let dev = dir.path().join("Developer");
+        std::fs::create_dir_all(dev.join("usr/bin")).unwrap();
+        std::fs::write(dev.join("usr/bin/git"), "git").unwrap();
+        let c = developer_tools_check(Some(Ok(dev.clone())), true).unwrap();
+        assert_eq!(c.status, Status::Pass, "{c}");
+        assert!(c.detail.contains("Developer"), "{c}");
+
+        // Nothing selected, or a folder that is gone (an Xcode moved to
+        // the bin): a failure if jobs would run the stub, a warning if
+        // they use another git.
+        let empty = dir.path().join("Xcode-old/Contents/Developer");
+        for dir in [Err("none is selected (No such file)".to_owned()), Ok(empty)] {
+            let c = developer_tools_check(Some(dir.clone()), true).unwrap();
+            assert_eq!(c.status, Status::Fail, "{c}");
+            assert!(
+                c.detail.contains("/usr/bin/git, which a pool's jobs use"),
+                "{c}"
+            );
+            assert!(c.detail.contains("xcode-select --install"), "{c}");
+            let c = developer_tools_check(Some(dir), false).unwrap();
+            assert_eq!(c.status, Status::Warn, "{c}");
+            assert!(c.detail.contains("xcode-select --install"), "{c}");
+        }
     }
 }
