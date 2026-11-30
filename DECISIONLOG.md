@@ -10,6 +10,43 @@ same pull request that makes it.
 
 Each entry says what was decided, why, and what it costs or rules out.
 
+## 2026-11-30: `aule init` is the one host setup command
+
+- **Decision:** the single setup command Ray asked for (one command that does
+  what the Mac mini's move from the bash fleet to aulë took by hand) is
+  `aule init`, not a new `aule setup`. init gains host steps and a
+  `--repair` mode (SPEC §6):
+  - a root-owned copy at `/usr/local/bin/aule`;
+  - pointing the service at that copy;
+  - the Git LFS filter;
+  - token reuse.
+
+  doctor reports; init fixes. Ray's choices:
+  - There's no built-in tool to retire bare-metal-gha-autoscaler. Both
+    hosts have moved, so SPEC §14 is a checklist.
+  - init offers the root-owned copy, and re-pointing the service at it,
+    with Yes as the default. On macOS the re-point reloads launchd, which
+    waits for running jobs to finish.
+  - When the jobs' git is Homebrew's, init sets the LFS filter by running
+    `git config --system` as the user who ran sudo, rather than printing
+    the command.
+- **Why:**
+  - init already does most of the work: it asks the questions, checks the
+    token, shows a plan before writing, runs doctor and installs the
+    service. A second orchestrator would duplicate all of that.
+  - The steps done by hand on the Mac mini each cost a separate sudo step
+    and two script bugs.
+  - The LFS filter is set with `git config` rather than
+    `git lfs install --system`. Homebrew's git-lfs belongs to the admin, and
+    root never runs a binary anyone but root could change.
+  - Three designs were compared (extend init, a new `setup`, risk-first).
+    The risk-first one was chosen, with details from the other two.
+- **Cost:**
+  - init gets bigger.
+  - Installing tools (Homebrew, git-lfs, Docker) stays manual, because root
+    can't run brew and apt is the admin's choice.
+  - A launchd re-point can wait a long time for jobs to finish.
+
 ## 2026-11-29: releases are cut on skeptic-mac and signed with aulë's own key
 
 - **Decision:** aulë releases are built, signed, notarized and shipped on
