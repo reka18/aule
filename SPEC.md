@@ -124,8 +124,19 @@ aule logs [--pool P] [--slot N] [-f]
 aule cache ls|prune [--pool P] [--slot N]
 aule service install|uninstall [--user U]   # writes and enables the systemd unit or launchd plist
 aule token check [--pool P]  # validity, type, scopes or permissions, expiry
-aule init                    # interactive: writes aule.toml and the token file, runs doctor
+aule init [--token-file F] [--repair]   # interactive host setup: adds a pool, or checks and repairs the host
 ```
+
+`aule init` is the one setup command: it takes a fresh host to running runners, and fixes up an existing one. On a host that already has pools it first asks whether to add a pool or check and repair the host; `--repair` goes straight to the repair. doctor reports, init fixes. Each step below reads the host's state first and acts only if something is missing. Every change is listed in the plan init shows and confirms before writing, so on a healthy host `--repair` prints only ✓ lines and changes nothing. If a step fails, init stops and lists what it did and what is still to do. It never starts or restarts aulë after a failure, and running it again picks up where it stopped. The steps:
+
+1. **Binary.** If anyone but root could change the running binary (a Homebrew install), offer, defaulting to Yes, to install a copy at `/usr/local/bin/aule`. It copies from the file it opened, owned by root, mode 755. The copy is written to a temporary name and renamed into place. It is then checked by hash and ownership, and every later step uses it.
+2. **Token.** Offer to reuse an existing pool's token file for the same org or repo if GitHub still accepts it. If a `--token-file` fails the check on a terminal, explain why and ask for the token instead. The `--token-file` source is never deleted; init reminds you to.
+3. **Pool questions.** As now, plus "Do jobs use Git LFS?" (Yes adds `git-lfs` to `require_tools`; the default is Yes if another pool requires it). In repair mode, LFS can be turned on for an existing pool.
+4. **Git LFS filter.** If a pool requires `git-lfs` and the jobs' git (found on the system PATH, as doctor finds it) lacks the filter, set `filter.lfs.clean`, `smudge`, `process` and `required` with `git config --system`. That runs as root if that `git` is root-only. Otherwise, as with Homebrew's git, whose system config is in the admin's own prefix, it runs as the user who ran sudo. If `git-lfs` itself is missing, init prints how to install it (`brew install git-lfs`, `apt install git-lfs`) and stops before starting aulë.
+5. **Service definition.** Install it if it is missing, as now. If it runs a different binary than the one from step 1, back up the old definition and point it at the new binary, then reload. systemd: `daemon-reload` and restart. launchd: `bootout` and `bootstrap`; `bootout` waits until running jobs finish, and init says so and offers to print the commands instead.
+6. **doctor**, then start or restart aulë. It restarts only when the binary, the service definition or a pool changed.
+
+Rule for every step: root never runs a binary that anyone but root could change. That is why init sets the LFS filter with `git config` and never runs `git lfs install`: Homebrew's git-lfs belongs to the admin. Every child process gets a cleared environment with HOME, USER, LOGNAME and PATH (the default PATH) set explicitly. A child that runs as the sudo user gets that user's uid, gid and groups from the password database. No step installs packages (no brew, no apt). The token never appears in argv, the environment or a log.
 
 `aule status` reconciles what aulë believes with what GitHub reports, and flags mismatches (for example, a runner reported offline while its process is alive). That shows things like the transient "all offline" view seen on 2026-11-27 instead of hiding them.
 
@@ -140,6 +151,8 @@ aule init                    # interactive: writes aule.toml and the token file,
 - the runner version is allowed by GitHub
 - the declared tools are present (§10)
 - when `git-lfs` is on the slot PATH, that the job user's git has the Git LFS filter (`git lfs install`), failing if the pool requires `git-lfs` and warning if not. Without it `git lfs pull` leaves pointer files in place of LFS files (L9). Debian's and Ubuntu's git-lfs package sets it system-wide; Homebrew's doesn't, so on a Mac run `sudo git lfs install --system` once. Nothing runs as the job user: doctor runs as root in an admin's terminal, and a job could take over any process of the job user's (ptrace) and type into that terminal. doctor reads the job user's `~/.gitconfig` and `$XDG_CONFIG_HOME/git/config` as files, walking from the real folder above the home by file descriptor so nothing can be swapped between a check and an open: no link is followed on the way (a job could point one at a device), only regular files the job user owns, opened non-blocking, includes not followed. It runs `git config` itself for the system and command-line scopes, which the admin controls: with `GIT_CONFIG_GLOBAL=/dev/null`, a home that doesn't exist, the system PATH and, from the slot's environment, only the `GIT_CONFIG_*` variables that pick those scopes. If the pool sets `GIT_CONFIG_GLOBAL`, doctor warns that it can't tell rather than guess. It runs that `git` only if no pool's job user could have replaced it (owns, or can write through a group or as anyone, the binary, a link on the way to it, or a folder above any of them; anything it can't check counts as replaceable), runs the resolved file, and kills it and anything it started after 10 s. doctor escapes control and invisible formatting characters in everything it prints, and shows at most 100 characters of a value, since some of it quotes files a job can write.
+- that the service definition runs a binary only root can change (fail), and the same binary as the one running doctor (warn: after `brew upgrade aule`, run `sudo $(brew --prefix)/opt/aule/bin/aule init --repair`; plain `aule` would find the old copy)
+- on macOS, that the Xcode Command Line Tools are installed (`xcode-select -p`); without them `/usr/bin/git` is only a stub
 - on macOS, whether the job user can use Xcode if requested
 
 The CLI talks to the daemon over a Unix socket (`{run_dir}/aule.sock`, mode 0660, group `aule`), so `status`, `drain` and the rest don't need root.
@@ -292,7 +305,8 @@ user   = "aule-web"
 - **v0.1 (MVP)**: Linux, one or more pools, fixed slots, JIT config, PAT auth, workspace wipe, `status`, `doctor`, `drain`, a systemd unit, `cargo install`.
 - **v0.2**: macOS and launchd, GitHub App auth, caches with caps, metrics and alerts, Homebrew tap, `.deb`.
 - **v0.3**: graceful self-upgrade, `aule cache`, per-slot cgroup resource limits (CPU and memory per slot, so one job can't starve the others).
-- **v1.0**: stable config format, signed apt repo, homebrew-core submission, migration tool from `bare-metal-gha-autoscaler` (reads `.envrc` and `scaler.properties`, writes `aule.toml`).
+- **v0.2 (continued)**: `aule init` as the one host setup command: a root-owned binary copy, `--repair`, re-pointing the service, the Git LFS filter, token reuse (§6).
+- **v1.0**: stable config format, signed apt repo, homebrew-core submission.
 - **v2 candidates**:
   - bounded on-host scaling (`min_idle`/`max`, idle-only scale-down)
   - per-job isolation: throwaway users or containers on Linux, and a throwaway Tart VM per job on macOS. That starts with `max_vms = 1` per Mac, the same single-VM policy as testing (§8.2), and never more than Apple's limit of 2
@@ -302,10 +316,12 @@ user   = "aule-web"
 
 ## 14. Migration from bare-metal-gha-autoscaler
 
-1. `aule init --from /path/to/bare-metal-gha-autoscaler` proposes a pool from `.envrc` and `scaler.properties`, and moves the token into `/etc/aule/secrets/`.
-2. Start the aulë pool alongside the old fleet with a different `name_prefix`, and check `aule status`.
-3. Drain the old fleet (`stop.sh` once idle, then `purge.sh` to deregister), and disable its unit.
-4. Workflows that target labels (`skeptic-baremetal`) don't change.
+Both hosts that ran the bash fleet now run aulë, so there's no built-in migration tool. To retire a fleet by hand:
+
+1. Run `sudo aule init` to add a pool with the same labels and a different `name_prefix`, and check `aule status`. Workflows that target labels (`skeptic-baremetal`) don't change.
+2. Stop the old fleet's service (`launchctl bootout system/<label>` or `systemctl disable --now <unit>`) and its autoscaler and runner loops. Then stop its idle runners and wait for busy ones to finish their job.
+3. Deregister and wipe the old runners as the old user, with that user's HOME set explicitly: `sudo -u <user> env -i HOME=<home> PATH=/usr/bin:/bin bash -c 'set -a; . <home>/.fleet.env; set +a; cd <fleet> && ./purge.sh'`. A plain `sudo -u` keeps the admin's HOME on macOS.
+4. Remove the old plist or unit. Then delete the old user and its home: `sysadminctl -deleteUser <user>` on macOS, `userdel -r <user>` on Linux.
 
 ## 15. Open questions
 
