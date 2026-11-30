@@ -111,6 +111,10 @@ pub trait Env {
     fn not_root_only(&self, exe: &Path) -> Option<String> {
         crate::service::not_root_only(exe)
     }
+    /// Where `aule init` keeps its root-owned copy of aulë.
+    fn root_copy(&self) -> PathBuf {
+        PathBuf::from(crate::service::ROOT_COPY)
+    }
 }
 
 /// This machine.
@@ -329,12 +333,9 @@ fn same_as_this_check(env: &dyn Env, bin: &Path) -> Check {
                 what,
                 format!(
                     "the service runs {shown}, which differs from this aule ({this}). If this \
-                     one is newer{caution}: sudo install -o root -m 755 {from} {to}, then \
-                     {restart}",
+                     one is newer{caution}: {fix}",
                     this = exe.display(),
-                    from = sh_quote(&exe),
-                    to = sh_quote(bin),
-                    restart = crate::service::RESTART_COMMAND
+                    fix = differs_fix(&exe, bin, !caution.is_empty() && bin == env.root_copy()),
                 ),
             )
         }
@@ -348,7 +349,7 @@ fn same_as_this_check(env: &dyn Env, bin: &Path) -> Check {
 
 /// `path` as one word of a shell command: as it is if it is plain,
 /// otherwise in single quotes.
-fn sh_quote(path: &Path) -> String {
+pub(crate) fn sh_quote(path: &Path) -> String {
     let p = path.to_string_lossy();
     if !p.is_empty()
         && p.chars()
@@ -361,6 +362,23 @@ fn sh_quote(path: &Path) -> String {
 }
 
 /// Whether two files hold the same bytes.
+/// The command that puts this aule (`exe`) where the service runs it
+/// (`bin`). When that is init's root-owned copy and this aule isn't root's
+/// alone (a Homebrew install after an upgrade), `init --repair` does it and
+/// restarts; otherwise a plain copy.
+fn differs_fix(exe: &Path, bin: &Path, repair: bool) -> String {
+    if repair {
+        format!("sudo {} init --repair", sh_quote(exe))
+    } else {
+        format!(
+            "sudo install -o root -m 755 {} {}, then {}",
+            sh_quote(exe),
+            sh_quote(bin),
+            crate::service::RESTART_COMMAND
+        )
+    }
+}
+
 fn same_contents(a: &Path, b: &Path) -> std::io::Result<bool> {
     use sha2::{Digest, Sha256};
     let hash = |p: &Path| -> std::io::Result<_> {
@@ -1111,6 +1129,8 @@ mod tests {
         not_root_only: Option<String>,
         /// Why the binary running doctor isn't root-only, if it isn't.
         exe_not_root_only: Option<String>,
+        /// Where init's root-owned copy is on this machine, if not the usual place.
+        root_copy: Option<PathBuf>,
     }
 
     impl Env for ServiceEnv {
@@ -1122,6 +1142,11 @@ mod tests {
         }
         fn current_exe(&self) -> std::io::Result<PathBuf> {
             Ok(self.exe.clone())
+        }
+        fn root_copy(&self) -> PathBuf {
+            self.root_copy
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(crate::service::ROOT_COPY))
         }
         fn not_root_only(&self, exe: &Path) -> Option<String> {
             let this = std::fs::canonicalize(&self.exe).unwrap_or_else(|_| self.exe.clone());
@@ -1139,6 +1164,7 @@ mod tests {
             exe: exe.to_path_buf(),
             not_root_only: not_root_only.map(str::to_owned),
             exe_not_root_only: None,
+            root_copy: None,
         })
     }
 
@@ -1192,6 +1218,7 @@ mod tests {
             exe: newer.clone(),
             not_root_only: None,
             exe_not_root_only: Some("/home/ray belongs to ray".into()),
+            root_copy: None,
         });
         assert_eq!(c.status, Status::Warn, "{c}");
         assert!(
@@ -1199,6 +1226,31 @@ mod tests {
                 .contains("(/home/ray belongs to ray, so check it is the build you mean first)"),
             "{c}"
         );
+        // The service runs init's root-owned copy and this aule isn't
+        // root's alone (Homebrew after an upgrade): init --repair fixes it.
+        let c = service_check(&ServiceEnv {
+            bin: Ok(Some(bin.clone())),
+            exe: newer.clone(),
+            not_root_only: None,
+            exe_not_root_only: Some("/home/ray belongs to ray".into()),
+            root_copy: Some(bin.clone()),
+        });
+        let real = std::fs::canonicalize(&newer).unwrap();
+        assert!(
+            c.detail
+                .ends_with(&format!(": sudo {} init --repair", real.display())),
+            "{c}"
+        );
+        assert!(!c.detail.contains("sudo install"), "{c}");
+        // A root-only aule isn't copied by init: the copy command stays.
+        let c = service_check(&ServiceEnv {
+            bin: Ok(Some(bin.clone())),
+            exe: newer.clone(),
+            not_root_only: None,
+            exe_not_root_only: None,
+            root_copy: Some(bin.clone()),
+        });
+        assert!(c.detail.contains("sudo install -o root -m 755 "), "{c}");
         // A path with a space is quoted in the command.
         let spaced = dir.path().join("my builds");
         std::fs::create_dir(&spaced).unwrap();
@@ -1270,6 +1322,7 @@ mod tests {
             exe: PathBuf::from("/nonexistent/aule"),
             not_root_only: None,
             exe_not_root_only: None,
+            root_copy: None,
         };
         let c = service_check(&env(Ok(None)));
         assert_eq!(c.status, Status::Warn, "{c}");

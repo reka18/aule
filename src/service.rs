@@ -174,6 +174,79 @@ pub fn start(restart: bool) -> std::io::Result<()> {
     }
 }
 
+/// Whether the running service was started before `bin` was last written,
+/// so it still runs what was there before. `false` when that can't be told.
+#[must_use]
+pub fn started_before(bin: &Path) -> bool {
+    let age = |t: std::time::SystemTime| t.elapsed().ok().map(|d| d.as_secs());
+    let Some(written) = std::fs::metadata(bin)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(age)
+    else {
+        return false;
+    };
+    let Some(pid) = main_pid() else {
+        return false;
+    };
+    let etime = Command::new("ps")
+        .args(["-o", "etime=", "-p", &pid.to_string()])
+        .stderr(Stdio::null())
+        .output();
+    let Some(running) = etime
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_etime(&String::from_utf8_lossy(&o.stdout)))
+    else {
+        return false;
+    };
+    running > written
+}
+
+/// The service's main process.
+#[cfg(not(target_os = "macos"))]
+fn main_pid() -> Option<u32> {
+    let out = Command::new("systemctl")
+        .args(["show", "--property=MainPID", "--value", "aule.service"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    (pid != 0).then_some(pid)
+}
+
+#[cfg(target_os = "macos")]
+fn main_pid() -> Option<u32> {
+    let out = Command::new("launchctl")
+        .args(["print", &format!("system/{LABEL}")])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("pid = ")?.trim().parse().ok())
+}
+
+/// Seconds from `ps -o etime`: `[[dd-]hh:]mm:ss`.
+#[must_use]
+pub fn parse_etime(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (days, rest) = match s.split_once('-') {
+        Some((d, rest)) => (d.parse::<u64>().ok()?, rest),
+        None => (0, s),
+    };
+    let parts: Vec<u64> = rest
+        .split(':')
+        .map(|p| p.parse().ok())
+        .collect::<Option<_>>()?;
+    let hms = match parts[..] {
+        [m, s] => m * 60 + s,
+        [h, m, s] => h * 3600 + m * 60 + s,
+        _ => return None,
+    };
+    Some(days * 86400 + hms)
+}
+
 /// The systemd unit and launchd plist that ship in `packaging/`, as
 /// `packaging/install.sh` installs them: for `/usr/local/bin/aule`.
 pub const SYSTEMD_UNIT: &str = include_str!("../packaging/systemd/aule.service");
@@ -846,5 +919,15 @@ mod tests {
         std::fs::remove_file(&dest).unwrap();
         std::os::unix::fs::symlink(&exe, &dest).unwrap();
         assert!(!is_root_only_copy(&exe, &dest, fine), "a link");
+    }
+    #[test]
+    fn ps_elapsed_times_are_read_in_every_form() {
+        assert_eq!(parse_etime("  00:07\n"), Some(7));
+        assert_eq!(parse_etime("12:34"), Some(754));
+        assert_eq!(parse_etime("01:02:03"), Some(3723));
+        assert_eq!(parse_etime("7-23:03:10"), Some(7 * 86400 + 82990));
+        assert_eq!(parse_etime(""), None);
+        assert_eq!(parse_etime("abc"), None);
+        assert_eq!(parse_etime("1:2:3:4"), None);
     }
 }

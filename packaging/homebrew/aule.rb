@@ -39,6 +39,8 @@ class Aule < Formula
     <<~EOS
       Add a pool of runners and start aulë as a system service:
         sudo #{opt_bin}/aule init
+      After an upgrade, on a machine that already runs aulë:
+        sudo #{opt_bin}/aule init --repair
     EOS
   end
 

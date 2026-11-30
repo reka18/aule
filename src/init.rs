@@ -90,10 +90,17 @@ pub trait Host {
     fn service_binary(&self) -> std::io::Result<(PathBuf, Option<String>)>;
     /// Writes the service definition for the binary at `exe`.
     fn install_service(&self, exe: &Path) -> std::io::Result<()>;
-    /// Whether the root-owned copy (`service::ROOT_COPY`) is already this binary.
+    /// Where the root-owned copy goes (`service::ROOT_COPY`).
+    fn copy_path(&self) -> PathBuf {
+        PathBuf::from(crate::service::ROOT_COPY)
+    }
+    /// Whether the root-owned copy is already this binary.
     fn copy_is_current(&self) -> bool;
     /// Why a copy there would be no safer (its folder isn't root's alone).
     fn copy_blocked(&self) -> Option<String>;
+    /// Whether the running service was started before its binary was last
+    /// replaced, so it still runs the old one.
+    fn runs_old_binary(&self) -> bool;
     /// Installs this binary as the root-owned copy and returns its path.
     fn install_copy(&self) -> std::io::Result<PathBuf>;
     /// Enables and starts aulë, or restarts it if it's running.
@@ -151,6 +158,9 @@ impl Host for System {
     fn copy_blocked(&self) -> Option<String> {
         crate::service::copy_blocked()
     }
+    fn runs_old_binary(&self) -> bool {
+        matches!(crate::service::installed_binary(), Ok(Some(bin)) if crate::service::started_before(&bin))
+    }
     fn install_copy(&self) -> std::io::Result<PathBuf> {
         crate::service::install_copy()
     }
@@ -169,6 +179,10 @@ pub enum Error {
     BadToken(String),
     #[error("the existing config has problems; fix them first:\n{0}")]
     BadConfig(String),
+    #[error("aule init --repair changes files only root can change, so run it as root: sudo {} init --repair", doctor::sh_quote(.0))]
+    NotRootRepair(PathBuf),
+    #[error("{} has no pools to check yet; add one with: sudo {} init", .0.display(), doctor::sh_quote(.1))]
+    NoPools(PathBuf, PathBuf),
     #[error("{0}")]
     Io(#[from] std::io::Error),
     #[error("writing the config produced an invalid file, so the old one was restored: {0}")]
@@ -226,22 +240,20 @@ pub async fn run_with_token(
     if !host.is_root() {
         return Err(Error::NotRoot);
     }
-    prompt.say("aulë setup: adds a pool of self-hosted GitHub Actions runners to this machine.");
-    prompt.say("Nothing is changed until you confirm the summary at the end.\n");
-
     let existing = Existing::load(config_path)?;
     if !existing.pools.is_empty() {
-        let list: Vec<String> = existing
-            .pools
-            .iter()
-            .map(|(n, s)| format!("{n} ({s} slots)"))
-            .collect();
-        prompt.say(&format!(
-            "Existing pools in {}: {}\n",
-            config_path.display(),
-            list.join(", ")
-        ));
+        prompt.say(&existing.pool_list(config_path));
+        let choice = prompt.select(
+            "What would you like to do?",
+            &["Add a pool".into(), "Check and repair this host".into()],
+            0,
+        )?;
+        if choice == 1 {
+            return repair_host(prompt, host, config_path).await;
+        }
     }
+    prompt.say("aulë setup: adds a pool of self-hosted GitHub Actions runners to this machine.");
+    prompt.say("Nothing is changed until you confirm the summary at the end.\n");
     let api = api_url
         .map(str::to_owned)
         .or(existing.api_url.clone())
@@ -255,8 +267,128 @@ pub async fn run_with_token(
         copy: binary == Binary::Copy,
     };
     apply(prompt, host, config_path, &existing, &plan, &api)?;
-    let copy = (binary != Binary::AsIs).then(|| PathBuf::from(crate::service::ROOT_COPY));
+    let copy = (binary != Binary::AsIs).then(|| host.copy_path());
     finish(prompt, host, config_path, &a, copy.as_deref()).await
+}
+
+/// `aule init --repair`: checks this host's setup and fixes what it can,
+/// without adding a pool. On a healthy host it changes nothing.
+pub async fn repair(
+    prompt: &mut dyn Prompt,
+    host: &dyn Host,
+    config_path: &Path,
+) -> Result<Done, Error> {
+    // Named by its full path: plain `aule` under sudo may be another copy.
+    if !host.is_root() {
+        return Err(Error::NotRootRepair(host.service_binary()?.0));
+    }
+    let existing = Existing::load(config_path)?;
+    if existing.pools.is_empty() {
+        return Err(Error::NoPools(
+            config_path.to_path_buf(),
+            host.service_binary()?.0,
+        ));
+    }
+    prompt.say(&existing.pool_list(config_path));
+    repair_host(prompt, host, config_path).await
+}
+
+/// The repair itself, for a host that has pools.
+async fn repair_host(
+    prompt: &mut dyn Prompt,
+    host: &dyn Host,
+    config_path: &Path,
+) -> Result<Done, Error> {
+    prompt.say("aulë repair: checks this host's setup and fixes what it can.");
+    prompt.say("Nothing is changed until you confirm.\n");
+
+    let binary = ask_binary(prompt, host)?;
+    let changed = binary == Binary::Copy;
+    // Step 1 found something it didn't fix: the copy was declined, or
+    // couldn't be offered.
+    let mut left_alone = false;
+    if changed {
+        prompt.say("Summary");
+        prompt.say(&copy_line(host));
+        if !prompt.confirm("Apply these changes?", true)? {
+            return Err(Error::Cancelled);
+        }
+        let to = host.install_copy()?;
+        prompt.say(&format!(
+            "✓ installed a copy of this aulë at {}",
+            to.display()
+        ));
+    } else if binary == Binary::AsIs {
+        if host.service_binary()?.1.is_none() {
+            prompt.say("✓ only root can change this aulë");
+        } else {
+            left_alone = true;
+        }
+    }
+    let copy = (binary != Binary::AsIs).then(|| host.copy_path());
+    // A copy from an earlier run that aulë wasn't restarted for counts too.
+    let restart = if changed {
+        Restart::Offer("Restart aulë to run the new copy? Running jobs finish first.")
+    } else if host.service() == Service::Active && host.runs_old_binary() {
+        Restart::Offer(
+            "aulë was started before its binary was last replaced, so it still runs the old \
+             one. Restart it? Running jobs finish first.",
+        )
+    } else {
+        Restart::NotNeeded
+    };
+    let checked =
+        check_and_start(prompt, host, config_path, None, copy.as_deref(), &restart).await?;
+    if matches!(restart, Restart::Offer(_)) && checked.service == Service::Active && !checked.acted
+    {
+        prompt.say(&format!(
+            "aulë keeps running the old binary until it restarts: {}",
+            crate::service::RESTART_COMMAND
+        ));
+    }
+    prompt.say(if checked.failures > 0 {
+        "\nNot done: see the failed checks above."
+    } else if changed || checked.acted {
+        "\nDone. Check on it with: aule status"
+    } else if !checked.binary_warned && !left_alone {
+        "\nDone. Nothing needed changing."
+    } else {
+        "\nDone. Nothing was changed; see the service binary check above."
+    });
+    Ok(Done {
+        pool: String::new(),
+        doctor_failures: checked.failures,
+        service: checked.service,
+    })
+}
+
+/// What `check_and_start` found and did.
+struct Checked {
+    /// Failed doctor checks.
+    failures: usize,
+    /// Doctor had something to say about the binary the service runs.
+    /// Other warnings (a pool that uses Docker, say) are the admin's choices.
+    binary_warned: bool,
+    /// The service's state beforehand.
+    service: Service,
+    /// The service was installed, started or restarted.
+    acted: bool,
+}
+
+/// The summary's line for the root-owned copy.
+fn copy_line(host: &dyn Host) -> String {
+    format!(
+        "  • install a copy of this aulë at {} (root's, mode 755)",
+        host.copy_path().display()
+    )
+}
+
+/// What to do about a running aulë once doctor passes.
+enum Restart<'a> {
+    /// Ask, with this question.
+    Offer(&'a str),
+    /// Nothing changed that a restart would pick up.
+    NotNeeded,
 }
 
 /// Which binary the service should run.
@@ -273,20 +405,21 @@ enum Binary {
 /// Step 1. If anyone but root could change this binary, offers a
 /// root-owned copy for the service to run. Nothing is written here.
 fn ask_binary(prompt: &mut dyn Prompt, host: &dyn Host) -> Result<Binary, Error> {
-    let copy = crate::service::ROOT_COPY;
+    let copy_path = host.copy_path();
+    let copy = copy_path.display();
     let (exe, why) = host.service_binary()?;
     let Some(why) = why else {
         return Ok(Binary::AsIs);
     };
     // Already running from where the copy would go: copying can't help.
-    if exe == Path::new(copy) {
+    if exe == copy_path {
         return Ok(Binary::AsIs);
     }
     // An installed service that runs another path keeps running it: init
     // doesn't move a service yet, so a copy would go unused. doctor, at
     // the end, says what that service runs.
     let installed = !matches!(host.service(), Service::NotInstalled);
-    if installed && host.doctor_env().service_binary() != Ok(Some(PathBuf::from(copy))) {
+    if installed && host.doctor_env().service_binary() != Ok(Some(copy_path.clone())) {
         return Ok(Binary::AsIs);
     }
     let (runs, will_run) = if installed {
@@ -400,10 +533,7 @@ fn apply(
     let block = pool_toml(a, &token_file);
     prompt.say("\nSummary");
     if plan.copy {
-        prompt.say(&format!(
-            "  • install a copy of this aulë at {} (root's, mode 755)",
-            crate::service::ROOT_COPY
-        ));
+        prompt.say(&copy_line(host));
     }
     if a.create_user {
         prompt.say(&format!(
@@ -449,13 +579,14 @@ fn apply(
     Ok(token_file)
 }
 
-/// Offers to write the service definition (for this binary) and start aulë.
+/// Offers to write the service definition (for this binary) and start
+/// aulë. Returns whether it did.
 /// `copy` is the root-owned copy, when init installed or found one.
 fn install_and_start(
     prompt: &mut dyn Prompt,
     host: &dyn Host,
     copy: Option<&Path>,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let (exe, why) = match copy {
         Some(copy) => (copy.to_path_buf(), None),
         None => host.service_binary()?,
@@ -473,10 +604,11 @@ fn install_and_start(
             exe.display()
         ));
     }
-    if prompt.confirm(
+    let yes = prompt.confirm(
         "Install the service and start aulë now (and at every boot)?",
         why.is_none(),
-    )? {
+    )?;
+    if yes {
         host.install_service(&exe)?;
         host.start_service(false)?;
         prompt.say("✓ installed the service and started aulë");
@@ -486,19 +618,25 @@ fn install_and_start(
             crate::service::ENABLE_COMMAND
         ));
     }
-    Ok(())
+    Ok(yes)
 }
 
-/// Runs `aule doctor` on the new pool and offers to start aulë.
-async fn finish(
+/// Runs `aule doctor` (on `pool`, or on every pool), prints it, and when
+/// nothing failed installs, starts or restarts the service.
+async fn check_and_start(
     prompt: &mut dyn Prompt,
     host: &dyn Host,
     config_path: &Path,
-    a: &PoolAnswers,
+    pool: Option<&str>,
     copy: Option<&Path>,
-) -> Result<Done, Error> {
-    prompt.say("\nChecking the new pool (aule doctor):");
-    let checks = doctor::run(config_path, Some(&a.name), host.doctor_env()).await;
+    restart: &Restart<'_>,
+) -> Result<Checked, Error> {
+    prompt.say(if pool.is_some() {
+        "\nChecking the new pool (aule doctor):"
+    } else {
+        "\nChecking this host (aule doctor):"
+    });
+    let checks = doctor::run(config_path, pool, host.doctor_env()).await;
     let service = host.service();
     for c in &checks {
         // No service yet: init offers to install it just below.
@@ -511,7 +649,15 @@ async fn finish(
         }
         prompt.say(&format!("  {c}"));
     }
-    let doctor_failures = checks.iter().filter(|c| c.status == Status::Fail).count();
+    let count = |s: Status| checks.iter().filter(|c| c.status == s).count();
+    let mut checked = Checked {
+        failures: count(Status::Fail),
+        binary_warned: checks
+            .iter()
+            .any(|c| c.what == doctor::SERVICE_BINARY && c.status != Status::Pass),
+        service,
+        acted: false,
+    };
     // Starting a binary someone else could change runs it as root: the
     // admin has to say yes, as when installing a service for such a binary.
     // The same when doctor couldn't tell which binary the service runs.
@@ -520,31 +666,50 @@ async fn finish(
             && (c.detail.contains(doctor::ROOT_RISK) || c.detail.contains(doctor::UNVERIFIED))
     });
 
-    if doctor_failures > 0 {
+    if checked.failures > 0 {
         prompt.say(&format!(
             "\nFix the failed checks, then start aulë with: {}",
             crate::service::RESTART_COMMAND
         ));
-    } else {
-        match service {
-            Service::NotInstalled => install_and_start(prompt, host, copy)?,
-            Service::Inactive => {
-                if prompt.confirm("Start aulë now (and at every boot)?", binary_ok)? {
-                    host.start_service(false)?;
-                    prompt.say("✓ started aulë");
-                }
-            }
-            Service::Active => {
-                if prompt.confirm(
-                    "Restart aulë to start the new pool? Running jobs finish first.",
-                    binary_ok,
-                )? {
-                    host.start_service(true)?;
-                    prompt.say("✓ restarted aulë");
-                }
+        return Ok(checked);
+    }
+    match service {
+        Service::NotInstalled => checked.acted = install_and_start(prompt, host, copy)?,
+        Service::Inactive => {
+            if prompt.confirm("Start aulë now (and at every boot)?", binary_ok)? {
+                host.start_service(false)?;
+                prompt.say("✓ started aulë");
+                checked.acted = true;
             }
         }
+        Service::Active => match restart {
+            Restart::Offer(question) => {
+                if prompt.confirm(question, binary_ok)? {
+                    host.start_service(true)?;
+                    prompt.say("✓ restarted aulë");
+                    checked.acted = true;
+                }
+            }
+            Restart::NotNeeded => prompt.say("✓ aulë is running; nothing changed, so no restart"),
+        },
     }
+    Ok(checked)
+}
+
+/// Runs `aule doctor` on the new pool and offers to start aulë.
+async fn finish(
+    prompt: &mut dyn Prompt,
+    host: &dyn Host,
+    config_path: &Path,
+    a: &PoolAnswers,
+    copy: Option<&Path>,
+) -> Result<Done, Error> {
+    let restart = Restart::Offer("Restart aulë to start the new pool? Running jobs finish first.");
+    let Checked {
+        failures: doctor_failures,
+        service,
+        ..
+    } = check_and_start(prompt, host, config_path, Some(&a.name), copy, &restart).await?;
     let runs_on = if a.generic_labels {
         let mut l = vec!["self-hosted".to_owned()];
         l.extend(a.labels.iter().cloned());
@@ -613,6 +778,19 @@ impl Existing {
         })
     }
 
+    /// One line naming the pools in the config.
+    fn pool_list(&self, config_path: &Path) -> String {
+        let list: Vec<String> = self
+            .pools
+            .iter()
+            .map(|(n, s)| format!("{n} ({s} slots)"))
+            .collect();
+        format!(
+            "Existing pools in {}: {}\n",
+            config_path.display(),
+            list.join(", ")
+        )
+    }
     fn slots(&self) -> u32 {
         self.pools.iter().map(|(_, s)| s).sum()
     }
