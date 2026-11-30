@@ -16,7 +16,15 @@ use crate::github::Scope;
 use crate::slot::SlotSpec;
 use crate::supervisor::{PoolSpec, Timing, VersionPolicy};
 
+/// The PATH a job gets after the pool's `path_prepend`.
+#[cfg(not(target_os = "macos"))]
 pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// The PATH a job gets after the pool's `path_prepend`. On macOS it starts
+/// with Homebrew's Apple Silicon prefix, as on GitHub's hosted macOS runners
+/// and after `brew shellenv`. Homebrew on Intel Macs uses `/usr/local`,
+/// which is already there.
+#[cfg(target_os = "macos")]
+pub const DEFAULT_PATH: &str = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -653,6 +661,15 @@ fn slot_env(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_path_ends_with_the_system_s_own() {
+        assert!(
+            DEFAULT_PATH.ends_with("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+        );
+        let homebrew = DEFAULT_PATH.starts_with("/opt/homebrew/bin:/opt/homebrew/sbin:");
+        assert_eq!(homebrew, cfg!(target_os = "macos"), "{DEFAULT_PATH}");
+    }
 
     const EXAMPLE: &str = r#"
 host_id = "auto"

@@ -13,7 +13,7 @@ labels = ["my-label"]             # runners also get self-hosted, the OS and the
 # generic_labels = false          # without those: only jobs naming my-label (runs-on: my-label)
 user = "aule-example"             # an unprivileged user that jobs run as
 # runner_group = "Default"
-# path_prepend = ["~/.cargo/bin"]
+# path_prepend = ["~/.cargo/bin"]  # before the default PATH (on macOS that starts with /opt/homebrew/bin)
 # env = { JAVA_HOME = "/usr/lib/jvm/java-21-openjdk-amd64" }
 require_tools = ["git", "bash"]
 caches = [
