@@ -186,11 +186,86 @@ pub const DEFINITION: &str = PLIST;
 #[cfg(not(target_os = "macos"))]
 pub const DEFINITION: &str = "/etc/systemd/system/aule.service";
 
+/// How to find the installed service's definition, for messages. systemd
+/// may have loaded it from another folder than `DEFINITION` (the .deb's is
+/// in /lib/systemd/system).
+#[cfg(target_os = "macos")]
+pub const DEFINITION_HINT: &str = PLIST;
+#[cfg(not(target_os = "macos"))]
+pub const DEFINITION_HINT: &str = "`systemctl cat aule` shows where it is";
+
 /// The path the service should run aulë from: this binary's, except that a
 /// Homebrew install's versioned Cellar path becomes Homebrew's `opt` link
 /// for it, which follows upgrades.
 pub fn service_binary() -> std::io::Result<PathBuf> {
     Ok(stable_path(&std::env::current_exe()?))
+}
+
+/// The binary the installed service runs, from its definition. `Ok(None)`
+/// when the service isn't installed.
+#[cfg(not(target_os = "macos"))]
+pub fn installed_binary() -> Result<Option<PathBuf>, String> {
+    // What systemd has loaded, whichever folder the unit is in (the .deb
+    // puts it in /lib/systemd/system) and with any drop-ins applied.
+    let out = Command::new("systemctl")
+        .args([
+            "show",
+            "--property=LoadState",
+            "--property=ExecStart",
+            "aule.service",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("systemctl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "systemctl show aule.service failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    exec_start_path(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// The binary in `systemctl show --property=LoadState --property=ExecStart`
+/// output. `Ok(None)` when no such unit is loaded.
+pub fn exec_start_path(show: &str) -> Result<Option<PathBuf>, String> {
+    let value = |key: &str| {
+        show.lines()
+            .find_map(|l| l.strip_prefix(key).and_then(|l| l.strip_prefix('=')))
+    };
+    if value("LoadState") == Some("not-found") {
+        return Ok(None);
+    }
+    // ExecStart={ path=/usr/local/bin/aule ; argv[]=/usr/local/bin/aule run … }
+    let path = value("ExecStart")
+        .and_then(|v| v.strip_prefix("{ path="))
+        .and_then(|v| v.split_once(" ; argv[]=").map(|(path, _)| path))
+        .filter(|p| !p.is_empty())
+        .ok_or("the unit has no ExecStart that systemctl can show")?;
+    Ok(Some(PathBuf::from(path)))
+}
+
+/// The binary the installed service runs, from its definition. `Ok(None)`
+/// when the service isn't installed.
+#[cfg(target_os = "macos")]
+pub fn installed_binary() -> Result<Option<PathBuf>, String> {
+    if !Path::new(PLIST).exists() {
+        return Ok(None);
+    }
+    // plutil reads XML and binary plists alike. `Program` wins over
+    // `ProgramArguments` in launchd when both are set.
+    for key in ["Program", "ProgramArguments.0"] {
+        let out = Command::new("/usr/bin/plutil")
+            .args(["-extract", key, "raw", "-o", "-", PLIST])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("plutil: {e}"))?;
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if out.status.success() && !path.is_empty() {
+            return Ok(Some(PathBuf::from(path)));
+        }
+    }
+    Err(format!("{PLIST} names no program that plutil can read"))
 }
 
 /// `<prefix>/Cellar/aule/<version>/bin/aule` → `<prefix>/opt/aule/bin/aule`;
@@ -226,29 +301,60 @@ pub fn render(template: &str, exe: &Path) -> std::io::Result<String> {
 }
 
 /// Why someone other than root could change what the service runs as
-/// root: the binary, or a folder above it, owned by another user or
-/// writable by group or others. `None` when only root can. Both the path
-/// and the file it links to are checked.
+/// root: the binary, a link on the way to it, or a folder above either,
+/// owned by another user or writable by group or others. `None` when only
+/// root can. Links are followed one hop at a time, so a link in the middle
+/// of the path is checked along with the folders above it and above what
+/// it points to. Anything that can't be checked counts as changeable.
 #[must_use]
 pub fn not_root_only(exe: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
-    let mut paths = vec![exe.to_path_buf()];
-    if let Ok(real) = std::fs::canonicalize(exe) {
-        paths.push(real);
+    not_root_only_in(exe, |p| {
+        let m = std::fs::symlink_metadata(p)?;
+        let target = if m.file_type().is_symlink() {
+            Some(std::fs::read_link(p)?)
+        } else {
+            None
+        };
+        Ok((m.uid(), m.mode(), target))
+    })
+}
+
+/// `not_root_only` over `lstat`, which gives a path's owner, its mode and,
+/// for a link, where it points, without following it.
+fn not_root_only_in(
+    exe: &Path,
+    lstat: impl Fn(&Path) -> std::io::Result<(u32, u32, Option<PathBuf>)>,
+) -> Option<String> {
+    const MAX_PATHS: usize = 400;
+    if !exe.is_absolute() {
+        return Some(format!("{} isn't an absolute path", exe.display()));
     }
-    for path in &paths {
-        for p in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-            let Ok(m) = std::fs::symlink_metadata(p) else {
+    let mut todo = vec![exe.to_path_buf()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(path) = todo.pop() {
+        for p in path.ancestors() {
+            if !seen.insert(p.to_path_buf()) {
                 continue;
+            }
+            if seen.len() > MAX_PATHS {
+                return Some(format!("{} goes through too many links", exe.display()));
+            }
+            let (uid, mode, target) = match lstat(p) {
+                Ok(found) => found,
+                Err(e) => return Some(format!("{} can't be checked ({e})", p.display())),
             };
-            if m.uid() != 0 {
-                let owner = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(m.uid()))
+            if uid != 0 {
+                let owner = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(uid))
                     .ok()
                     .flatten()
-                    .map_or_else(|| format!("uid {}", m.uid()), |u| u.name);
+                    .map_or_else(|| format!("uid {uid}"), |u| u.name);
                 return Some(format!("{} belongs to {owner}", p.display()));
             }
-            if m.mode() & 0o022 != 0 && !m.file_type().is_symlink() {
+            if let Some(target) = target {
+                // An absolute target replaces the folder in `join`.
+                todo.push(p.parent().unwrap_or(Path::new("/")).join(target));
+            } else if mode & 0o022 != 0 {
                 return Some(format!(
                     "{} can be written by others than root",
                     p.display()
@@ -390,6 +496,28 @@ mod tests {
     }
 
     #[test]
+    fn the_unit_s_binary_is_read_from_systemctl_show() {
+        let loaded = "LoadState=loaded\nExecStart={ path=/opt/x/aule ; argv[]=/opt/x/aule run --config /etc/aule/aule.toml ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }\n";
+        assert_eq!(
+            exec_start_path(loaded),
+            Ok(Some(PathBuf::from("/opt/x/aule")))
+        );
+        // Property order isn't promised.
+        let swapped = "ExecStart={ path=/usr/bin/aule ; argv[]=/usr/bin/aule run ; ignore_errors=no }\nLoadState=loaded\n";
+        assert_eq!(
+            exec_start_path(swapped),
+            Ok(Some(PathBuf::from("/usr/bin/aule")))
+        );
+        assert_eq!(
+            exec_start_path("LoadState=not-found\nExecStart=\n"),
+            Ok(None)
+        );
+        // A unit that is there but has nothing to start is an error, not "not installed".
+        assert!(exec_start_path("LoadState=loaded\nExecStart=\n").is_err());
+        assert!(exec_start_path("LoadState=masked\n").is_err());
+    }
+
+    #[test]
     fn a_path_that_would_need_quoting_is_refused() {
         for exe in [
             "/Users/a b/bin/aule",
@@ -414,5 +542,110 @@ mod tests {
             assert!(not_root_only(&exe).is_some());
         }
         assert_eq!(not_root_only(Path::new("/")), None);
+        // What can't be checked counts as changeable.
+        assert!(not_root_only(Path::new("/nonexistent-aule/bin/aule")).is_some());
+        assert!(not_root_only(Path::new("bin/aule")).is_some());
+    }
+
+    /// A made-up tree: path → (uid, mode, link target). Anything else is missing.
+    fn tree(
+        entries: &[(&str, u32, u32, Option<&str>)],
+    ) -> impl Fn(&Path) -> std::io::Result<(u32, u32, Option<PathBuf>)> {
+        let map: std::collections::HashMap<PathBuf, (u32, u32, Option<PathBuf>)> = entries
+            .iter()
+            .map(|&(p, uid, mode, t)| (PathBuf::from(p), (uid, mode, t.map(PathBuf::from))))
+            .collect();
+        move |p| {
+            map.get(p)
+                .cloned()
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+        }
+    }
+
+    #[test]
+    fn each_link_on_the_way_is_followed_one_hop_at_a_time() {
+        const DIR: u32 = 0o755;
+        // /opt/aule → /srv/cur → /usr/local, all links root's. The file
+        // and its real path are root-only; /srv is ray's, so ray can
+        // re-point /srv/cur.
+        let base = [
+            ("/", 0, DIR, None),
+            ("/opt", 0, DIR, None),
+            ("/opt/aule", 0, 0o777, Some("/srv/cur")),
+            ("/opt/aule/bin", 0, DIR, None),
+            ("/opt/aule/bin/aule", 0, DIR, None),
+            ("/srv/cur", 0, 0o777, Some("../usr/local")),
+            ("/srv/cur/..", 0, DIR, None),
+            ("/srv/../usr/local", 0, DIR, None),
+            ("/srv/../usr", 0, DIR, None),
+            ("/srv/..", 0, DIR, None),
+        ];
+        let exe = Path::new("/opt/aule/bin/aule");
+        let with_srv = |uid, mode| {
+            let mut t = base.to_vec();
+            t.push(("/srv", uid, mode, None));
+            not_root_only_in(exe, tree(&t))
+        };
+        assert_eq!(with_srv(0, DIR), None);
+        // (A name instead of "uid 1000" where the machine has such a user.)
+        assert!(with_srv(1000, DIR).unwrap().starts_with("/srv belongs to "));
+        assert_eq!(
+            with_srv(0, 0o775).unwrap(),
+            "/srv can be written by others than root"
+        );
+        // A link's own mode (always 777) isn't held against it.
+        // A hop that can't be looked at counts as changeable.
+        assert_eq!(
+            not_root_only_in(exe, tree(&base)).unwrap(),
+            "/srv can't be checked (entity not found)"
+        );
+        // A loop of links ends.
+        let looped = [
+            ("/", 0, DIR, None),
+            ("/a", 0, 0o777, Some("/b")),
+            ("/b", 0, 0o777, Some("/a")),
+        ];
+        assert_eq!(not_root_only_in(Path::new("/a"), tree(&looped)), None);
+    }
+
+    #[test]
+    fn a_link_in_the_middle_of_the_path_is_followed_and_checked() {
+        // /proc/self (Linux) and /var (macOS) are root-owned links.
+        #[cfg(target_os = "linux")]
+        let (through, lands_in) = ("/proc/self/root/etc/passwd", "/etc/passwd");
+        #[cfg(target_os = "macos")]
+        let (through, lands_in) = ("/var/db/../../etc/hosts", "/etc/hosts");
+        // Root-only all the way: fine, links and all.
+        assert_eq!(not_root_only(Path::new(lands_in)), None);
+        if cfg!(target_os = "macos") {
+            assert_eq!(not_root_only(Path::new(through)), None);
+        }
+        // A link (here the tester's, or in the tester's folder) on the way
+        // to a root-only file is named, even though the file it reaches
+        // and that file's real path are root-only.
+        if !nix::unistd::geteuid().is_root() {
+            let dir = tempfile::tempdir().unwrap();
+            let link = dir.path().join("etc");
+            std::os::unix::fs::symlink("/etc", &link).unwrap();
+            let via = link.join(Path::new(lands_in).file_name().unwrap());
+            assert!(via.exists());
+            assert!(not_root_only(&via).is_some());
+        }
+        // A link loop ends.
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(dir.path().join("b"), dir.path().join("a")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("a"), dir.path().join("b")).unwrap();
+        assert!(not_root_only(&dir.path().join("a/aule")).is_some());
+        let _ = through;
+        // A root-owned link is followed: /proc/self leads to /proc/<pid>,
+        // which belongs to the tester.
+        #[cfg(target_os = "linux")]
+        if !nix::unistd::geteuid().is_root() {
+            let why = not_root_only(Path::new("/proc/self")).unwrap();
+            assert!(
+                why.starts_with("/proc/") && why.contains("belongs to"),
+                "{why}"
+            );
+        }
     }
 }

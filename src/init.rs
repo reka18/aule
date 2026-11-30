@@ -388,12 +388,27 @@ async fn finish(
 ) -> Result<Done, Error> {
     prompt.say("\nChecking the new pool (aule doctor):");
     let checks = doctor::run(config_path, Some(&a.name), host.doctor_env()).await;
+    let service = host.service();
     for c in &checks {
+        // No service yet: init offers to install it just below.
+        // A failure is always shown: it stops init below.
+        if matches!(service, Service::NotInstalled)
+            && c.what == doctor::SERVICE_BINARY
+            && c.status != Status::Fail
+        {
+            continue;
+        }
         prompt.say(&format!("  {c}"));
     }
     let doctor_failures = checks.iter().filter(|c| c.status == Status::Fail).count();
+    // Starting a binary someone else could change runs it as root: the
+    // admin has to say yes, as when installing a service for such a binary.
+    // The same when doctor couldn't tell which binary the service runs.
+    let binary_ok = !checks.iter().any(|c| {
+        c.what == doctor::SERVICE_BINARY
+            && (c.detail.contains(doctor::ROOT_RISK) || c.detail.contains(doctor::UNVERIFIED))
+    });
 
-    let service = host.service();
     if doctor_failures > 0 {
         prompt.say(&format!(
             "\nFix the failed checks, then start aulë with: {}",
@@ -403,7 +418,7 @@ async fn finish(
         match service {
             Service::NotInstalled => install_and_start(prompt, host)?,
             Service::Inactive => {
-                if prompt.confirm("Start aulë now (and at every boot)?", true)? {
+                if prompt.confirm("Start aulë now (and at every boot)?", binary_ok)? {
                     host.start_service(false)?;
                     prompt.say("✓ started aulë");
                 }
@@ -411,7 +426,7 @@ async fn finish(
             Service::Active => {
                 if prompt.confirm(
                     "Restart aulë to start the new pool? Running jobs finish first.",
-                    true,
+                    binary_ok,
                 )? {
                     host.start_service(true)?;
                     prompt.say("✓ restarted aulë");
