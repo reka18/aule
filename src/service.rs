@@ -19,7 +19,10 @@ pub const RESTART_COMMAND: &str = "sudo launchctl kill TERM system/io.github.rek
 pub const RESTART_COMMAND: &str = "sudo systemctl restart aule";
 /// What to run by hand so the service picks up a changed definition.
 #[cfg(target_os = "macos")]
-pub const RELOAD_COMMAND: &str = "sudo launchctl bootout system/io.github.reka18.aule; sudo launchctl bootstrap system /Library/LaunchDaemons/io.github.reka18.aule.plist";
+pub const RELOAD_COMMAND: &str = "sudo launchctl bootout system/io.github.reka18.aule; \
+     while sudo launchctl print system/io.github.reka18.aule >/dev/null 2>&1; do sleep 2; done; \
+     sudo launchctl enable system/io.github.reka18.aule; \
+     sudo launchctl bootstrap system /Library/LaunchDaemons/io.github.reka18.aule.plist";
 #[cfg(not(target_os = "macos"))]
 pub const RELOAD_COMMAND: &str = "sudo systemctl restart aule";
 
@@ -394,13 +397,12 @@ pub fn repoint_text(text: &str, from: &str, to: &str) -> Option<String> {
     let lines: Vec<String> = text
         .split_inclusive('\n')
         .map(|line| {
-            if let Some(rest) = line
-                .strip_prefix("ExecStart=")
-                .and_then(|l| l.strip_prefix(from))
-                .filter(|rest| rest.starts_with([' ', '\t', '\n', '\r']) || rest.is_empty())
+            if let Some((head, rest)) = exec_start_program(line)
+                .and_then(|(head, program)| Some((head, program.strip_prefix(from)?)))
+                .filter(|(_, rest)| rest.starts_with([' ', '\t', '\n', '\r']) || rest.is_empty())
             {
                 found = true;
-                format!("ExecStart={to}{rest}")
+                format!("{head}{to}{rest}")
             } else if line.contains(&element) {
                 found = true;
                 line.replace(&element, &format!("<string>{to}</string>"))
@@ -412,44 +414,124 @@ pub fn repoint_text(text: &str, from: &str, to: &str) -> Option<String> {
     found.then(|| lines.concat())
 }
 
+/// Splits an `ExecStart` line of a unit into everything up to the program
+/// (the key, `=`, spaces and systemd's prefixes such as `-` and `@`) and
+/// the rest, which starts with the program.
+fn exec_start_program(line: &str) -> Option<(&str, &str)> {
+    let value = line
+        .strip_prefix("ExecStart")?
+        .trim_start_matches([' ', '\t'])
+        .strip_prefix('=')?
+        .trim_start_matches([' ', '\t'])
+        .trim_start_matches(['-', '@', ':', '+', '!']);
+    Some(line.split_at(line.len() - value.len()))
+}
+
+/// The new text of a definition that should run `to` in place of `from`:
+/// `old` edited where it names `from`, or `template` rendered for `to`
+/// when there is no definition file yet (the service was loaded from
+/// elsewhere, like the .deb's unit). A file that is there but doesn't name
+/// `from` the way [`repoint_text`] reads it is the admin's own: an error,
+/// not a replacement.
+fn repointed(old: Option<&str>, from: &Path, to: &Path, template: &str) -> std::io::Result<String> {
+    let to_text = plain_path(to)?;
+    let Some(old) = old else {
+        return render(template, to);
+    };
+    repoint_text(old, &from.to_string_lossy(), to_text).ok_or_else(|| {
+        std::io::Error::other(format!(
+            "{DEFINITION} doesn't name {} in a way aule init can edit, so nothing was changed; \
+             put {to_text} there by hand",
+            from.display()
+        ))
+    })
+}
+
 /// Points the installed service at `to` in place of `from`. The definition
-/// at [`DEFINITION`] is edited where it names `from`; if it doesn't (the
-/// service was loaded from elsewhere, like the .deb's unit), a fresh one
-/// for `to` is written there. The old file is first copied into
-/// `backup_dir`, and that copy's path returned. The running service isn't
-/// touched: [`reload`] does that.
+/// at [`DEFINITION`] is edited where it names `from`; if there is no file
+/// there (the service was loaded from elsewhere, like the .deb's unit), a
+/// fresh one for `to` is written. The old file is first copied into
+/// `backup_dir`, and that copy's path returned. Neither file gets wider
+/// permissions than the old one had. The running service isn't touched:
+/// [`reload`] does that.
 pub fn repoint(from: &Path, to: &Path, backup_dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    use std::os::unix::fs::PermissionsExt;
     #[cfg(target_os = "macos")]
     let template = LAUNCHD_PLIST;
     #[cfg(not(target_os = "macos"))]
     let template = SYSTEMD_UNIT;
-    let to_text = plain_path(to)?;
     let definition = Path::new(DEFINITION);
-    let old = match std::fs::read_to_string(definition) {
-        Ok(t) => Some(t),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+    let (old, mode) = match std::fs::read_to_string(definition) {
+        Ok(t) => {
+            let mode = std::fs::metadata(definition)?.permissions().mode();
+            (Some(t), mode & 0o644)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, 0o644),
         Err(e) => return Err(e),
     };
-    let new = old
-        .as_deref()
-        .and_then(|t| repoint_text(t, &from.to_string_lossy(), to_text))
-        .map_or_else(|| render(template, to), Ok)?;
+    let new = repointed(old.as_deref(), from, to, template)?;
     let backup = match &old {
         Some(old) => {
             let name = definition.file_name().unwrap_or_default().to_string_lossy();
             let secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
+            std::fs::create_dir_all(backup_dir)?;
             let backup = backup_dir.join(format!("{name}.bak-{secs}"));
-            write_root_file(&backup, old)?;
+            write_root_file(&backup, old, mode)?;
             Some(backup)
         }
         None => None,
     };
-    write_root_file(definition, &new)?;
+    write_root_file(definition, &new, mode)?;
     #[cfg(not(target_os = "macos"))]
-    run("systemctl", &["daemon-reload"])?;
+    {
+        run("systemctl", &["daemon-reload"])?;
+        // A drop-in can set ExecStart over the file's.
+        if installed_binary() != Ok(Some(to.to_path_buf())) {
+            return Err(std::io::Error::other(format!(
+                "{DEFINITION} now names {}, but systemd still starts something else: a \
+                 drop-in may set ExecStart ({DEFINITION_HINT})",
+                to.display()
+            )));
+        }
+    }
     Ok(backup)
+}
+
+/// Whether the service manager holds an older definition than the file:
+/// launchd keeps what it loaded until the job is booted out, so a
+/// definition changed without a [`reload`] isn't in use yet.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn definition_not_loaded() -> bool {
+    let Ok(Some(bin)) = installed_binary() else {
+        return false;
+    };
+    let printed = Command::new("launchctl")
+        .args(["print", &format!("system/{LABEL}")])
+        .stderr(Stdio::null())
+        .output();
+    let Ok(out) = printed else {
+        return false;
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|l| {
+            l.trim()
+                .strip_prefix("program = ")
+                .map(str::trim)
+                .map(PathBuf::from)
+        })
+        .is_some_and(|loaded| loaded != bin)
+}
+
+/// systemd reads the unit again at `daemon-reload`, which every change
+/// here runs, and a restart then uses it.
+#[cfg(not(target_os = "macos"))]
+#[must_use]
+pub fn definition_not_loaded() -> bool {
+    false
 }
 
 /// Starts the service on a definition that was just changed. `active`:
@@ -683,7 +765,7 @@ pub fn install(exe: &Path) -> std::io::Result<()> {
     let template = SYSTEMD_UNIT;
     let text = render(template, exe)?;
     create_control_group()?;
-    write_root_file(Path::new(DEFINITION), &text)?;
+    write_root_file(Path::new(DEFINITION), &text, 0o644)?;
     #[cfg(not(target_os = "macos"))]
     run("systemctl", &["daemon-reload"])?;
     Ok(())
@@ -716,8 +798,8 @@ fn create_control_group() -> std::io::Result<()> {
     run("groupadd", &["--system", "aule"])
 }
 
-/// Writes `text` to `path` as root's, mode 644, replacing it in one step.
-fn write_root_file(path: &Path, text: &str) -> std::io::Result<()> {
+/// Writes `text` to `path` as root's with `mode`, replacing it in one step.
+fn write_root_file(path: &Path, text: &str, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let tmp = path.with_extension("aule-tmp");
     {
@@ -725,12 +807,12 @@ fn write_root_file(path: &Path, text: &str) -> std::io::Result<()> {
             .write(true)
             .create(true)
             .truncate(true)
-            .mode(0o644)
+            .mode(mode)
             .open(&tmp)?;
         std::io::Write::write_all(&mut f, text.as_bytes())?;
         f.sync_all()?;
     }
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
     // root:wheel on macOS, root:root on Linux: gid 0 either way.
     nix::unistd::chown(
         &tmp,
@@ -1065,5 +1147,40 @@ mod tests {
         );
         let plist = "<string>/opt/aule/extra</string>\n";
         assert!(repoint_text(plist, "/opt/aule", "/x").is_none());
+        // systemd's prefixes and spacing are kept.
+        for (line, moved) in [
+            ("ExecStart=-/opt/aule run\n", "ExecStart=-/x run\n"),
+            ("ExecStart = @/opt/aule run\n", "ExecStart = @/x run\n"),
+            ("ExecStart=+!/opt/aule\n", "ExecStart=+!/x\n"),
+        ] {
+            assert_eq!(
+                repoint_text(line, "/opt/aule", "/x").as_deref(),
+                Some(moved)
+            );
+        }
+    }
+
+    #[test]
+    fn a_definition_init_can_t_edit_is_left_alone_and_a_missing_one_is_written_fresh() {
+        let (from, to) = (Path::new("/opt/aule"), Path::new("/usr/local/bin/aule"));
+        // No file: the shipped definition, for the new binary.
+        assert_eq!(
+            repointed(None, from, to, SYSTEMD_UNIT).unwrap(),
+            render(SYSTEMD_UNIT, to).unwrap()
+        );
+        // The admin's own file, which starts aulë some other way: an error
+        // that names the file, never the template over it.
+        let mine = "[Service]\nExecStart=/bin/sh -c '/opt/aule run'\nLimitNOFILE=1\n";
+        let err = repointed(Some(mine), from, to, SYSTEMD_UNIT).unwrap_err();
+        assert!(err.to_string().contains(DEFINITION), "{err}");
+        assert!(err.to_string().contains("nothing was changed"), "{err}");
+        // A file that names it is edited, keeping the rest.
+        let mine = "[Service]\nExecStart=/opt/aule run --config /srv/a.toml\nLimitNOFILE=1\n";
+        assert_eq!(
+            repointed(Some(mine), from, to, SYSTEMD_UNIT).unwrap(),
+            "[Service]\nExecStart=/usr/local/bin/aule run --config /srv/a.toml\nLimitNOFILE=1\n"
+        );
+        // A path that would need quoting is refused before anything else.
+        assert!(repointed(None, from, Path::new("/my builds/aule"), SYSTEMD_UNIT).is_err());
     }
 }

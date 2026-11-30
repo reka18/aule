@@ -94,6 +94,8 @@ struct FakeHost {
     repointed: RefCell<Vec<(PathBuf, PathBuf)>>,
     /// Each start through a reload: whether the service was running.
     reloaded: RefCell<Vec<bool>>,
+    /// The service manager still holds the definition from before a change.
+    definition_not_loaded: bool,
     /// The running service was started before its binary was replaced.
     runs_old_binary: bool,
     /// Where the root-owned copy goes on this fake machine.
@@ -118,6 +120,7 @@ impl FakeHost {
             copies: RefCell::default(),
             repointed: RefCell::default(),
             reloaded: RefCell::default(),
+            definition_not_loaded: false,
             runs_old_binary: false,
             copy_path: PathBuf::from("/usr/local/bin/aule"),
             env: FakeEnv::default(),
@@ -238,6 +241,9 @@ impl Host for FakeHost {
     fn reload_service(&self, active: bool) -> std::io::Result<()> {
         self.reloaded.borrow_mut().push(active);
         Ok(())
+    }
+    fn definition_not_loaded(&self) -> bool {
+        self.definition_not_loaded
     }
     fn runs_old_binary(&self) -> bool {
         self.runs_old_binary
@@ -1115,6 +1121,97 @@ fn homebrew_host_with_service(bin: &Path) -> FakeHost {
     }
 }
 
+/// A Homebrew aulë whose installed service runs `bin`, which others can
+/// change too.
+fn homebrew_service(bin: &Path) -> FakeHost {
+    FakeHost {
+        env: FakeEnv {
+            service_binary: Some((
+                bin.to_path_buf(),
+                Some("/opt/homebrew belongs to ray".into()),
+            )),
+        },
+        ..homebrew_host_with_service(bin)
+    }
+}
+
+#[tokio::test]
+async fn a_service_on_a_root_only_binary_isn_t_moved_to_a_copy_of_homebrew_s() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config_with_a_pool(dir.path(), &gh).await;
+    let bin = dir.path().join("aule");
+    std::fs::write(&bin, "aule").unwrap();
+    let host = homebrew_host_with_service(&bin);
+    let mut s = Script::new(&[]);
+    init::repair(&mut s, &host, &cfg).await.unwrap();
+    let log = s.text();
+    assert!(!log.contains("? "), "{log}");
+    assert!(host.repointed.borrow().is_empty(), "{log}");
+    assert_eq!(*host.copies.borrow(), 0, "{log}");
+}
+
+#[tokio::test]
+async fn a_change_that_wasn_t_reloaded_is_picked_up_by_the_next_run() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config_with_a_pool(dir.path(), &gh).await;
+    // An earlier run pointed the service here but didn't restart it.
+    let host = FakeHost {
+        definition_not_loaded: true,
+        ..host_with_service(dir.path(), Service::Active, None)
+    };
+    let mut s = Script::new(&["<default>"]);
+    init::repair(&mut s, &host, &cfg).await.unwrap();
+    let log = s.text();
+    assert!(
+        log.contains("? Restart aulë on its new definition?"),
+        "{log}"
+    );
+    assert_eq!(*host.reloaded.borrow(), [true], "{log}");
+    assert!(host.started.borrow().is_empty(), "{log}");
+
+    // Declined again: repair doesn't call the host healthy.
+    let host = FakeHost {
+        definition_not_loaded: true,
+        ..host_with_service(dir.path(), Service::Active, None)
+    };
+    let mut s = Script::new(&["n"]);
+    init::repair(&mut s, &host, &cfg).await.unwrap();
+    let log = s.text();
+    assert!(host.reloaded.borrow().is_empty(), "{log}");
+    assert!(log.contains(aule::service::RELOAD_COMMAND), "{log}");
+    assert!(!log.contains("Nothing needed changing"), "{log}");
+
+    // Adding a pool: the restart goes through a reload, and declining it
+    // prints the commands.
+    for (answer, reloaded) in [("<default>", true), ("n", false)] {
+        let host = FakeHost {
+            definition_not_loaded: true,
+            ..host_with_service(dir.path(), Service::Active, None)
+        };
+        let mut answers = vec!["0"];
+        answers.extend(happy(answer));
+        answers[5] = if reloaded { "second" } else { "third" };
+        let mut s = Script::new(&answers);
+        init::run(&mut s, &host, &cfg, Some(&gh.uri()))
+            .await
+            .unwrap();
+        let log = s.text();
+        assert!(host.started.borrow().is_empty(), "{log}");
+        assert_eq!(
+            *host.reloaded.borrow(),
+            vec![true; usize::from(reloaded)],
+            "{log}"
+        );
+        assert_eq!(
+            log.contains(aule::service::RELOAD_COMMAND),
+            !reloaded,
+            "{log}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_service_that_runs_homebrew_s_binary_is_pointed_at_the_copy() {
     let gh = github().await;
@@ -1124,7 +1221,7 @@ async fn a_service_that_runs_homebrew_s_binary_is_pointed_at_the_copy() {
     let copy = PathBuf::from("/usr/local/bin/aule");
 
     // Repair: one question for the copy and the move, then the summary.
-    let host = homebrew_host_with_service(&brew);
+    let host = homebrew_service(&brew);
     let mut s = Script::new(&["<default>", "<default>"]);
     init::repair(&mut s, &host, &cfg).await.unwrap();
     let log = s.text();
@@ -1158,7 +1255,7 @@ async fn a_service_that_runs_homebrew_s_binary_is_pointed_at_the_copy() {
     // The copy is already there: only the move is asked about.
     let host = FakeHost {
         copy_is_current: true,
-        ..homebrew_host_with_service(&brew)
+        ..homebrew_service(&brew)
     };
     let mut s = Script::new(&["<default>", "<default>"]);
     init::repair(&mut s, &host, &cfg).await.unwrap();
@@ -1176,7 +1273,7 @@ async fn a_service_that_runs_homebrew_s_binary_is_pointed_at_the_copy() {
 
     // Declined, or the summary declined: nothing is moved.
     for answers in [&["n"][..], &["y", "n"][..]] {
-        let host = homebrew_host_with_service(&brew);
+        let host = homebrew_service(&brew);
         let mut s = Script::new(answers);
         let _ = init::repair(&mut s, &host, &cfg).await;
         assert!(host.repointed.borrow().is_empty(), "{}", s.text());
@@ -1184,7 +1281,7 @@ async fn a_service_that_runs_homebrew_s_binary_is_pointed_at_the_copy() {
     }
 
     // Adding a pool moves it too, in the same summary.
-    let host = homebrew_host_with_service(&brew);
+    let host = homebrew_service(&brew);
     let mut answers = vec!["0", "<default>"];
     answers.extend(happy("<default>"));
     answers[6] = "<default>"; // a pool name that isn't taken
