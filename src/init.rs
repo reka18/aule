@@ -90,6 +90,12 @@ pub trait Host {
     fn service_binary(&self) -> std::io::Result<(PathBuf, Option<String>)>;
     /// Writes the service definition for the binary at `exe`.
     fn install_service(&self, exe: &Path) -> std::io::Result<()>;
+    /// Whether the root-owned copy (`service::ROOT_COPY`) is already this binary.
+    fn copy_is_current(&self) -> bool;
+    /// Why a copy there would be no safer (its folder isn't root's alone).
+    fn copy_blocked(&self) -> Option<String>;
+    /// Installs this binary as the root-owned copy and returns its path.
+    fn install_copy(&self) -> std::io::Result<PathBuf>;
     /// Enables and starts aulë, or restarts it if it's running.
     fn start_service(&self, restart: bool) -> std::io::Result<()>;
 }
@@ -138,6 +144,15 @@ impl Host for System {
     }
     fn install_service(&self, exe: &Path) -> std::io::Result<()> {
         crate::service::install(exe)
+    }
+    fn copy_is_current(&self) -> bool {
+        crate::service::copy_is_current()
+    }
+    fn copy_blocked(&self) -> Option<String> {
+        crate::service::copy_blocked()
+    }
+    fn install_copy(&self) -> std::io::Result<PathBuf> {
+        crate::service::install_copy()
     }
     fn start_service(&self, restart: bool) -> std::io::Result<()> {
         crate::service::start(restart)
@@ -232,9 +247,83 @@ pub async fn run_with_token(
         .or(existing.api_url.clone())
         .unwrap_or_else(|| "https://api.github.com".into());
 
+    let binary = ask_binary(prompt, host)?;
     let (a, token) = ask_all(prompt, host, &existing, &api, token).await?;
-    apply(prompt, host, config_path, &existing, &a, &token, &api)?;
-    finish(prompt, host, config_path, &a).await
+    let plan = Plan {
+        a: &a,
+        token: &token,
+        copy: binary == Binary::Copy,
+    };
+    apply(prompt, host, config_path, &existing, &plan, &api)?;
+    let copy = (binary != Binary::AsIs).then(|| PathBuf::from(crate::service::ROOT_COPY));
+    finish(prompt, host, config_path, &a, copy.as_deref()).await
+}
+
+/// Which binary the service should run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Binary {
+    /// The one running init.
+    AsIs,
+    /// A root-owned copy of it, still to be installed.
+    Copy,
+    /// The root-owned copy that is already there.
+    HaveCopy,
+}
+
+/// Step 1. If anyone but root could change this binary, offers a
+/// root-owned copy for the service to run. Nothing is written here.
+fn ask_binary(prompt: &mut dyn Prompt, host: &dyn Host) -> Result<Binary, Error> {
+    let copy = crate::service::ROOT_COPY;
+    let (exe, why) = host.service_binary()?;
+    let Some(why) = why else {
+        return Ok(Binary::AsIs);
+    };
+    // Already running from where the copy would go: copying can't help.
+    if exe == Path::new(copy) {
+        return Ok(Binary::AsIs);
+    }
+    // An installed service that runs another path keeps running it: init
+    // doesn't move a service yet, so a copy would go unused. doctor, at
+    // the end, says what that service runs.
+    let installed = !matches!(host.service(), Service::NotInstalled);
+    if installed && host.doctor_env().service_binary() != Ok(Some(PathBuf::from(copy))) {
+        return Ok(Binary::AsIs);
+    }
+    let (runs, will_run) = if installed {
+        ("the service runs it", "which the service runs")
+    } else {
+        ("the service will run it", "for the service to run")
+    };
+    if host.copy_is_current() {
+        prompt.say(&format!(
+            "✓ {copy} is a copy of this aulë that only root can change; {runs}.\n"
+        ));
+        return Ok(Binary::HaveCopy);
+    }
+    prompt.say(&format!(
+        "This aulë is {}. {why}, so they could change what the service runs as root.",
+        exe.display()
+    ));
+    if let Some(blocked) = host.copy_blocked() {
+        prompt.say(&format!(
+            "A copy at {copy} would be no safer ({blocked}), so none is offered.\n"
+        ));
+        return Ok(Binary::AsIs);
+    }
+    let yes = prompt.confirm(
+        &format!("Install a copy that only root can change at {copy}, {will_run}?"),
+        true,
+    )?;
+    prompt.say("");
+    Ok(if yes { Binary::Copy } else { Binary::AsIs })
+}
+
+/// What `apply` writes once the summary is confirmed.
+struct Plan<'a> {
+    a: &'a PoolAnswers,
+    token: &'a str,
+    /// Install the root-owned copy of this binary.
+    copy: bool,
 }
 
 /// Every question, in order. Nothing is written.
@@ -299,10 +388,10 @@ fn apply(
     host: &dyn Host,
     config_path: &Path,
     existing: &Existing,
-    a: &PoolAnswers,
-    token: &str,
+    plan: &Plan,
     api: &str,
 ) -> Result<PathBuf, Error> {
+    let (a, token) = (plan.a, plan.token);
     let secrets = config_path
         .parent()
         .unwrap_or(Path::new("/etc/aule"))
@@ -310,6 +399,12 @@ fn apply(
     let token_file = secrets.join(format!("{}.token", a.name));
     let block = pool_toml(a, &token_file);
     prompt.say("\nSummary");
+    if plan.copy {
+        prompt.say(&format!(
+            "  • install a copy of this aulë at {} (root's, mode 755)",
+            crate::service::ROOT_COPY
+        ));
+    }
     if a.create_user {
         prompt.say(&format!(
             "  • create user {} (locked password, no extra groups)",
@@ -336,6 +431,13 @@ fn apply(
         return Err(Error::Cancelled);
     }
 
+    if plan.copy {
+        let to = host.install_copy()?;
+        prompt.say(&format!(
+            "✓ installed a copy of this aulë at {}",
+            to.display()
+        ));
+    }
     if a.create_user {
         host.create_user(&a.user)?;
         prompt.say(&format!("✓ created user {}", a.user));
@@ -348,8 +450,16 @@ fn apply(
 }
 
 /// Offers to write the service definition (for this binary) and start aulë.
-fn install_and_start(prompt: &mut dyn Prompt, host: &dyn Host) -> Result<(), Error> {
-    let (exe, why) = host.service_binary()?;
+/// `copy` is the root-owned copy, when init installed or found one.
+fn install_and_start(
+    prompt: &mut dyn Prompt,
+    host: &dyn Host,
+    copy: Option<&Path>,
+) -> Result<(), Error> {
+    let (exe, why) = match copy {
+        Some(copy) => (copy.to_path_buf(), None),
+        None => host.service_binary()?,
+    };
     prompt.say(&format!(
         "\naulë isn't installed as a system service yet. It would run {} as root, from {}.",
         exe.display(),
@@ -358,7 +468,7 @@ fn install_and_start(prompt: &mut dyn Prompt, host: &dyn Host) -> Result<(), Err
     if let Some(why) = &why {
         prompt.say(&format!(
             "⚠ {why}, so they could change what runs as root. To avoid that, copy aulë to \
-             /usr/local/bin (sudo install -m 755 {} /usr/local/bin/aule) and run \
+             /usr/local/bin (sudo install -o root -m 755 {} /usr/local/bin/aule) and run \
              /usr/local/bin/aule init.",
             exe.display()
         ));
@@ -385,6 +495,7 @@ async fn finish(
     host: &dyn Host,
     config_path: &Path,
     a: &PoolAnswers,
+    copy: Option<&Path>,
 ) -> Result<Done, Error> {
     prompt.say("\nChecking the new pool (aule doctor):");
     let checks = doctor::run(config_path, Some(&a.name), host.doctor_env()).await;
@@ -416,7 +527,7 @@ async fn finish(
         ));
     } else {
         match service {
-            Service::NotInstalled => install_and_start(prompt, host)?,
+            Service::NotInstalled => install_and_start(prompt, host, copy)?,
             Service::Inactive => {
                 if prompt.confirm("Start aulë now (and at every boot)?", binary_ok)? {
                     host.start_service(false)?;
