@@ -83,6 +83,8 @@ struct FakeHost {
     copy_is_current: bool,
     /// Installing the copy fails with this.
     copy_fails: Option<String>,
+    /// Why a copy would be no safer, if it wouldn't be.
+    copy_blocked: Option<String>,
     copies: RefCell<u32>,
     env: FakeEnv,
 }
@@ -99,6 +101,7 @@ impl FakeHost {
             installed: RefCell::default(),
             copy_is_current: false,
             copy_fails: None,
+            copy_blocked: None,
             copies: RefCell::default(),
             env: FakeEnv::default(),
         }
@@ -209,6 +212,9 @@ impl Host for FakeHost {
     }
     fn copy_is_current(&self) -> bool {
         self.copy_is_current
+    }
+    fn copy_blocked(&self) -> Option<String> {
+        self.copy_blocked.clone()
     }
     fn install_copy(&self) -> std::io::Result<PathBuf> {
         if let Some(e) = &self.copy_fails {
@@ -879,7 +885,10 @@ async fn a_copy_that_is_already_there_is_used_without_asking() {
     .await
     .unwrap();
     let log = s.text();
-    assert!(log.contains("✓ /usr/local/bin/aule is a copy"), "{log}");
+    assert!(
+        log.contains("✓ /usr/local/bin/aule is a copy of this aulë that only root can change; the service will run it."),
+        "{log}"
+    );
     assert!(!log.contains("Install a copy"), "{log}");
     assert!(!log.contains("• install a copy"), "{log}");
     assert_eq!(*host.copies.borrow(), 0, "{log}");
@@ -1052,4 +1061,106 @@ async fn by_default_a_pool_keeps_the_generic_labels() {
         s.text()
             .contains("Take only jobs that name this pool's labels")
     );
+}
+
+/// A Homebrew aulë run on a host whose installed service runs `bin`.
+fn homebrew_host_with_service(bin: &Path) -> FakeHost {
+    FakeHost {
+        service: Service::Active,
+        env: FakeEnv {
+            service_binary: Some((bin.to_path_buf(), None)),
+        },
+        ..homebrew_host()
+    }
+}
+
+#[tokio::test]
+async fn a_service_that_runs_another_binary_gets_no_offer_of_a_copy() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("aule");
+    std::fs::write(&bin, "aule").unwrap();
+    // Even with the copy already there: this service doesn't run it.
+    for copy_is_current in [false, true] {
+        let host = FakeHost {
+            copy_is_current,
+            ..homebrew_host_with_service(&bin)
+        };
+        let cfg = dir.path().join(format!("{copy_is_current}.toml"));
+        let mut s = Script::new(&happy("<default>"));
+        init::run(&mut s, &host, &cfg, Some(&gh.uri()))
+            .await
+            .unwrap();
+        let log = s.text();
+        assert!(!log.contains("a copy"), "{log}");
+        assert_eq!(*host.copies.borrow(), 0, "{log}");
+    }
+}
+
+#[tokio::test]
+async fn a_service_that_runs_the_copy_has_it_brought_up_to_date() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let host = homebrew_host_with_service(Path::new("/usr/local/bin/aule"));
+    let mut s = Script::new(&with_copy_answer("<default>", "<default>"));
+    init::run(
+        &mut s,
+        &host,
+        &dir.path().join("aule.toml"),
+        Some(&gh.uri()),
+    )
+    .await
+    .unwrap();
+    let log = s.text();
+    assert!(
+        log.contains("at /usr/local/bin/aule, which the service runs?"),
+        "{log}"
+    );
+    assert_eq!(*host.copies.borrow(), 1, "{log}");
+    assert!(host.installed.borrow().is_empty(), "{log}");
+
+    // Already up to date: said, not asked.
+    let host = FakeHost {
+        copy_is_current: true,
+        ..homebrew_host_with_service(Path::new("/usr/local/bin/aule"))
+    };
+    let mut s = Script::new(&happy("<default>"));
+    init::run(&mut s, &host, &dir.path().join("b.toml"), Some(&gh.uri()))
+        .await
+        .unwrap();
+    let log = s.text();
+    assert!(
+        log.contains("only root can change; the service runs it."),
+        "{log}"
+    );
+    assert_eq!(*host.copies.borrow(), 0, "{log}");
+}
+
+#[tokio::test]
+async fn no_copy_is_offered_where_it_would_be_no_safer() {
+    let gh = github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let host = FakeHost {
+        copy_blocked: Some("/usr/local/bin belongs to ray".into()),
+        ..homebrew_host()
+    };
+    // No answer for a copy question: there is none. The service isn't
+    // installed for the binary as it is without a yes.
+    let mut s = Script::new(&happy("<default>"));
+    init::run(
+        &mut s,
+        &host,
+        &dir.path().join("aule.toml"),
+        Some(&gh.uri()),
+    )
+    .await
+    .unwrap();
+    let log = s.text();
+    assert!(
+        log.contains("would be no safer (/usr/local/bin belongs to ray), so none is offered"),
+        "{log}"
+    );
+    assert!(!log.contains("? Install a copy"), "{log}");
+    assert_eq!(*host.copies.borrow(), 0, "{log}");
+    assert!(host.installed.borrow().is_empty(), "{log}");
 }

@@ -92,6 +92,8 @@ pub trait Host {
     fn install_service(&self, exe: &Path) -> std::io::Result<()>;
     /// Whether the root-owned copy (`service::ROOT_COPY`) is already this binary.
     fn copy_is_current(&self) -> bool;
+    /// Why a copy there would be no safer (its folder isn't root's alone).
+    fn copy_blocked(&self) -> Option<String>;
     /// Installs this binary as the root-owned copy and returns its path.
     fn install_copy(&self) -> std::io::Result<PathBuf>;
     /// Enables and starts aulë, or restarts it if it's running.
@@ -145,6 +147,9 @@ impl Host for System {
     }
     fn copy_is_current(&self) -> bool {
         crate::service::copy_is_current()
+    }
+    fn copy_blocked(&self) -> Option<String> {
+        crate::service::copy_blocked()
     }
     fn install_copy(&self) -> std::io::Result<PathBuf> {
         crate::service::install_copy()
@@ -277,9 +282,21 @@ fn ask_binary(prompt: &mut dyn Prompt, host: &dyn Host) -> Result<Binary, Error>
     if exe == Path::new(copy) {
         return Ok(Binary::AsIs);
     }
+    // An installed service that runs another path keeps running it: init
+    // doesn't move a service yet, so a copy would go unused. doctor, at
+    // the end, says what that service runs.
+    let installed = !matches!(host.service(), Service::NotInstalled);
+    if installed && host.doctor_env().service_binary() != Ok(Some(PathBuf::from(copy))) {
+        return Ok(Binary::AsIs);
+    }
+    let (runs, will_run) = if installed {
+        ("the service runs it", "which the service runs")
+    } else {
+        ("the service will run it", "for the service to run")
+    };
     if host.copy_is_current() {
         prompt.say(&format!(
-            "✓ {copy} is a copy of this aulë that only root can change; the service uses it.\n"
+            "✓ {copy} is a copy of this aulë that only root can change; {runs}.\n"
         ));
         return Ok(Binary::HaveCopy);
     }
@@ -287,8 +304,14 @@ fn ask_binary(prompt: &mut dyn Prompt, host: &dyn Host) -> Result<Binary, Error>
         "This aulë is {}. {why}, so they could change what the service runs as root.",
         exe.display()
     ));
+    if let Some(blocked) = host.copy_blocked() {
+        prompt.say(&format!(
+            "A copy at {copy} would be no safer ({blocked}), so none is offered.\n"
+        ));
+        return Ok(Binary::AsIs);
+    }
     let yes = prompt.confirm(
-        &format!("Install a copy that only root can change at {copy}, for the service to run?"),
+        &format!("Install a copy that only root can change at {copy}, {will_run}?"),
         true,
     )?;
     prompt.say("");
@@ -445,7 +468,7 @@ fn install_and_start(
     if let Some(why) = &why {
         prompt.say(&format!(
             "⚠ {why}, so they could change what runs as root. To avoid that, copy aulë to \
-             /usr/local/bin (sudo install -m 755 {} /usr/local/bin/aule) and run \
+             /usr/local/bin (sudo install -o root -m 755 {} /usr/local/bin/aule) and run \
              /usr/local/bin/aule init.",
             exe.display()
         ));

@@ -372,13 +372,32 @@ pub const ROOT_COPY: &str = "/usr/local/bin/aule";
 /// Whether [`ROOT_COPY`] is already a root-only copy of this binary.
 #[must_use]
 pub fn copy_is_current() -> bool {
-    let dest = Path::new(ROOT_COPY);
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
+    std::env::current_exe()
+        .is_ok_and(|exe| is_root_only_copy(&exe, Path::new(ROOT_COPY), not_root_only))
+}
+
+/// Whether `dest` is a plain file with `exe`'s contents that only root can
+/// change, going by `not_root_only`.
+fn is_root_only_copy(
+    exe: &Path,
+    dest: &Path,
+    not_root_only: impl Fn(&Path) -> Option<String>,
+) -> bool {
     std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_file())
         && not_root_only(dest).is_none()
-        && matches!((sha256_file(&exe), sha256_file(dest)), (Ok(a), Ok(b)) if a == b)
+        && matches!((sha256_file(exe), sha256_file(dest)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Why a copy at [`ROOT_COPY`] would be no safer: its folder, or the
+/// nearest one above it that exists, isn't root's alone. `None` when a
+/// copy there can be.
+#[must_use]
+pub fn copy_blocked() -> Option<String> {
+    let mut dir = Path::new(ROOT_COPY).parent()?;
+    while std::fs::symlink_metadata(dir).is_err() {
+        dir = dir.parent()?;
+    }
+    not_root_only(dir)
 }
 
 /// Copies this binary to [`ROOT_COPY`], owned by root with mode 755, and
@@ -386,6 +405,12 @@ pub fn copy_is_current() -> bool {
 /// there (a `/usr/local/bin` that isn't root's).
 pub fn install_copy() -> std::io::Result<PathBuf> {
     let dest = Path::new(ROOT_COPY);
+    // Before anything is replaced there.
+    if let Some(why) = copy_blocked() {
+        return Err(std::io::Error::other(format!(
+            "{why}, so a copy at {ROOT_COPY} would be no safer; nothing was copied"
+        )));
+    }
     let mut src = std::fs::File::open(std::env::current_exe()?)?;
     copy_binary(&mut src, dest, true)?;
     if let Some(why) = not_root_only(dest) {
@@ -757,7 +782,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let from = dir.path().join("from");
         std::fs::write(&from, vec![7u8; 200_000]).unwrap();
-        // A folder that doesn't exist yet, and a link where the copy goes.
+        // A link where the copy goes.
         let dest = dir.path().join("new/bin/aule");
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
         let elsewhere = dir.path().join("elsewhere");
@@ -797,5 +822,29 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(left, ["aule"], "the temporary file is removed");
+    }
+    #[test]
+    fn only_a_root_only_plain_file_with_the_same_contents_counts_as_the_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("exe");
+        std::fs::write(&exe, "this aule").unwrap();
+        let dest = dir.path().join("aule");
+        let fine = |_: &Path| None;
+        assert!(!is_root_only_copy(&exe, &dest, fine), "nothing there");
+
+        std::fs::write(&dest, "this aule").unwrap();
+        assert!(is_root_only_copy(&exe, &dest, fine));
+        assert!(
+            !is_root_only_copy(&exe, &dest, |_| Some("someone can change it".into())),
+            "others can change it"
+        );
+
+        std::fs::write(&dest, "that aule").unwrap();
+        assert!(!is_root_only_copy(&exe, &dest, fine), "other contents");
+
+        // A link to this very binary is not a copy.
+        std::fs::remove_file(&dest).unwrap();
+        std::os::unix::fs::symlink(&exe, &dest).unwrap();
+        assert!(!is_root_only_copy(&exe, &dest, fine), "a link");
     }
 }
