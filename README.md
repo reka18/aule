@@ -2,7 +2,7 @@
 
 Keeps a fixed number of GitHub Actions self-hosted runners ready on machines you own, on Linux and macOS. Each runner is ephemeral and single-use, gets a clean workspace, and runs under a dedicated, unprivileged user. You install one Rust binary with `cargo`, `brew` or `apt`.
 
-Status: **v0.1.0**, on Linux and macOS. The design and roadmap are in [SPEC.md](SPEC.md).
+Status: **v0.1.1**, on Linux and macOS. The design and roadmap are in [SPEC.md](SPEC.md).
 
 ## Why aulë
 
